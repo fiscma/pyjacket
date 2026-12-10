@@ -384,7 +384,17 @@ def resolve_java(explicit):
 def resolve_python(explicit):
     """An absolute path to python.exe: the explicit one, else the interpreter
     running this script."""
-    p = explicit or sys.executable
+    p = explicit
+    if not p:
+        p = sys.executable
+        # In a venv, sys.executable is a launcher that starts the base
+        # interpreter as a child; the SCM can't talk to that child.
+        if sys.prefix != sys.base_prefix:
+            p = getattr(sys, "_base_executable", "") or ""
+            if not p or os.path.normcase(os.path.dirname(os.path.abspath(p))) == \
+                    os.path.normcase(os.path.dirname(os.path.abspath(sys.executable))):
+                raise Error("python: running in a virtual environment; pass --python "
+                            "with the path of the base python.exe")
     if not p:
         raise Error("python: cannot tell which interpreter to use, pass --python")
     p = os.path.abspath(p)
@@ -1915,6 +1925,9 @@ def cmd_install(args):
     c.resolve()
     python = resolve_python(fs.values["python"])
     script = os.path.realpath(os.path.abspath(__file__))
+    if not os.path.basename(script).lower().endswith("pyjacket.py"):
+        raise Error("the script must be named pyjacket.py (it is %s); start, stop and "
+                    "uninstall recognize services by that name" % os.path.basename(script))
 
     _warn_if_in_profile("python.exe", python)
     _warn_if_in_profile("pyjacket.py", script)
@@ -1925,11 +1938,22 @@ def cmd_install(args):
     print("%s installed (start with: pyjacket.py start %s)" % (c.name, c.name))
 
 
+def _has_console():
+    if sys.platform != "win32":
+        return True
+    try:
+        return bool(ctypes.WinDLL("kernel32").GetConsoleWindow())
+    except Exception:
+        return True
+
+
 def _report_early_failure(args, text):
     name = ""
-    for i, a in enumerate(args[:-1]):
-        if a == "--name":
+    for i, a in enumerate(args):
+        if a == "--name" and i + 1 < len(args):
             name = args[i + 1]
+        elif a.startswith("--name="):
+            name = a[len("--name="):]
     log, close = open_event_log(name or "pyjacket")
     try:
         log.errorf("run: %s", text)
@@ -1946,12 +1970,25 @@ def cmd_run(args):
         # Under the SCM the dispatcher takes over and returns when the service
         # has stopped. From a terminal it fails at once and we run in the
         # foreground.
-        if ServiceHost(c).run():
+        host = ServiceHost(c)
+        if host.run():
+            if not host.handle:
+                raise ExitCode(1)  # never got a status handle; already logged
             return
+        if not _has_console():
+            # Not the SCM and no terminal either, e.g. a venv launcher shim
+            # started by the SCM whose child python.exe lands here. Don't run
+            # a JVM nobody supervises.
+            raise Error("run: not started by the Service Control Manager and no console; "
+                        "if python.exe is a venv launcher, reinstall with --python <base python.exe>")
+    except (ExitCode, KeyboardInterrupt):
+        raise
     except Exception:
         # Under the SCM nobody sees stderr. The event log is the only place
-        # a failure before the dispatcher connects can go.
-        _report_early_failure(args, traceback.format_exc())
+        # a failure before the dispatcher connects can go. From a terminal,
+        # stderr is enough.
+        if not _has_console():
+            _report_early_failure(args, traceback.format_exc())
         raise
     c.resolve()
     kill_children_on_exit()
@@ -1964,8 +2001,14 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     # A service process has no console: Python sets the std streams to None.
     for stream in ("stdout", "stderr"):
-        if getattr(sys, stream) is None:
+        f = getattr(sys, stream)
+        if f is None:
             setattr(sys, stream, open(os.devnull, "w"))
+        elif hasattr(f, "reconfigure"):
+            try:
+                f.reconfigure(errors="replace")  # non-ASCII paths on a cp1252 pipe
+            except Exception:
+                pass
     if not argv:
         sys.stderr.write(USAGE + "\n")
         return 2

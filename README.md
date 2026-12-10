@@ -27,7 +27,7 @@ environment variables.
 
 ## Requirements
 
-- Windows, Python 3.8 or newer (developed against 3.14), 64-bit.
+- Windows, Python 3.9 or newer (developed against 3.14), 64-bit.
 - A Java runtime.
 - Python must live outside user profiles: an all-users install
   (`C:\Program Files\Python314`) or the python.org embeddable zip unpacked
