@@ -1923,15 +1923,34 @@ def cmd_install(args):
     print("%s installed (start with: pyjacket.py start %s)" % (c.name, c.name))
 
 
+def _report_early_failure(args, text):
+    name = ""
+    for i, a in enumerate(args[:-1]):
+        if a == "--name":
+            name = args[i + 1]
+    log, close = open_event_log(name or "pyjacket")
+    try:
+        log.errorf("run: %s", text)
+    finally:
+        close()
+
+
 def cmd_run(args):
     """What the service's binary path invokes. Also works from a terminal for
     debugging."""
-    c = parse_args(args)
-    _win()
-    # Under the SCM the dispatcher takes over and returns when the service has
-    # stopped. From a terminal it fails at once and we run in the foreground.
-    if ServiceHost(c).run():
-        return
+    try:
+        c = parse_args(args)
+        _win()
+        # Under the SCM the dispatcher takes over and returns when the service
+        # has stopped. From a terminal it fails at once and we run in the
+        # foreground.
+        if ServiceHost(c).run():
+            return
+    except Exception:
+        # Under the SCM nobody sees stderr. The event log is the only place
+        # a failure before the dispatcher connects can go.
+        _report_early_failure(args, traceback.format_exc())
+        raise
     c.resolve()
     kill_children_on_exit()
     code = run_interactive(c, StderrLogger(sys.stderr))
@@ -1941,6 +1960,10 @@ def cmd_run(args):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
+    # A service process has no console: Python sets the std streams to None.
+    for stream in ("stdout", "stderr"):
+        if getattr(sys, stream) is None:
+            setattr(sys, stream, open(os.devnull, "w"))
     if not argv:
         sys.stderr.write(USAGE + "\n")
         return 2
