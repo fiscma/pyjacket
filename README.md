@@ -1,10 +1,231 @@
 # pyjacket
 
 Run a JAR as a Windows service, using only the Python standard library.
+One Python file, one JAR, nothing else.
 
-The service binary is `python.exe`; `pyjacket.py` talks to the Service Control
+pyjacket is a port of [gojacket](https://github.com/fiscma/gojacket) for
+machines where an unsigned executable is blocked but `python.exe` is not. The
+service binary is `python.exe`; `pyjacket.py` talks to the Service Control
 Manager through `ctypes`. No third-party packages, no extra executables.
+
+```
+C:\Program Files\pyjacket\
+└── pyjacket.py
+
+C:\Services\MyApp\
+└── myapp.jar
+```
+
+## Invariant
 
 **The wrapper owns the process. The application owns its configuration.**
 
-Status: feasibility probe.
+pyjacket manages the lifecycle of a JVM process through the Windows Service
+Control Manager (SCM). It knows nothing about the application inside the JAR:
+no logging frameworks, no profiles, no property files, no app-specific
+environment variables.
+
+## Requirements
+
+- Windows, Python 3.8 or newer (developed against 3.14), 64-bit.
+- A Java runtime.
+- Python must live outside user profiles: an all-users install
+  (`C:\Program Files\Python314`) or the python.org embeddable zip unpacked
+  somewhere like `C:\Tools\python`. Microsoft Store Python and per-user
+  installs under `C:\Users\...` are not suitable.
+
+## Usage
+
+```
+python pyjacket.py install   --name MyApp --jar myapp.jar [options] [-- app args...]
+python pyjacket.py start     MyApp
+python pyjacket.py stop      MyApp
+python pyjacket.py restart   MyApp
+python pyjacket.py status    MyApp
+python pyjacket.py uninstall MyApp
+python pyjacket.py version
+```
+
+Run these from an elevated prompt.
+
+`install` options:
+
+| Flag                 | Meaning                                                              |
+| -------------------- | -------------------------------------------------------------------- |
+| `--name`             | Service name (required).                                             |
+| `--jar`              | JAR to run (required). Made absolute, must exist.                    |
+| `--display-name`     | Name shown in the Services console. Default: the service name.       |
+| `--description`      | Description shown in the Services console.                           |
+| `--java`             | Path to `java.exe`. Default: `%JAVA_HOME%\bin\java.exe`, then `PATH`. |
+| `--python`           | Path to `python.exe` the service runs under. Default: the interpreter running `install`. Made absolute, must exist. |
+| `--jvm-opt`          | JVM option, e.g. `--jvm-opt -Xmx512m`. Repeatable.                   |
+| `--workdir`          | Working directory. Default: the JAR's directory.                     |
+| `--stop-timeout`     | How long the JVM gets to shut down before it is killed. Default `30s`. |
+| `--startup-window`   | How long JVM console output is logged after start. Default `2m`, `0` = not at all. |
+| `--start`            | `auto` (default), `delayed` or `manual`.                             |
+| `-- app args...`     | Everything after `--` is passed to the application unchanged.        |
+
+Durations use Go syntax: `30s`, `2m`, `1h30m`, `1.5s`, `0`.
+
+The JVM is started as `java [jvm opts] -jar <jar> [app args]`. The Java path
+is resolved once, at install time, and stored as an absolute path.
+
+Launch parameters are stored in the service registration itself, in the
+service's binary path:
+
+```
+"C:\Program Files\Python314\python.exe" -I "C:\Program Files\pyjacket\pyjacket.py" run --name MyApp --jar ...
+```
+
+`-I` runs Python in isolated mode, so `PYTHONPATH`, user site-packages and
+the current directory can't inject code into the service. There is no
+configuration file. `status` reads the parameters back, including the startup
+window (`startup log:`). `pyjacket.py run` with the same flags starts the JVM
+in the foreground, which is handy for debugging; Ctrl+C stops it.
+
+pyjacket only manages services whose binary path looks like
+`<python> -I <...pyjacket.py> run ...`. Anything else is refused.
+
+## Service account
+
+The usual workflow: an administrator installs from an elevated shell in their
+own account, then changes the service's logon account to a technical user in
+`services.msc`. pyjacket does not set the account itself (it runs as
+LocalSystem until you change it).
+
+The technical account needs:
+
+- read and execute on the Python installation and on `pyjacket.py`,
+- read on the JAR and on `java.exe`'s installation,
+- write on the working directory (`<name>.out.log` and the application's own
+  files go there).
+
+If `python.exe` or `pyjacket.py` sits inside a user profile (anywhere under
+the parent of `%USERPROFILE%`, for example `C:\Users\...`), `install` prints a
+warning: another account usually can't read it. The install still goes
+through.
+
+## Where things go
+
+- **Windows Event Log**, Application log, source = the service name:
+  wrapper messages only (JVM started, exit code, stop requested, kill after
+  timeout, startup failures). The source is registered by `install` and removed
+  by `uninstall`. An existing source with the same name that belongs to
+  something else is left alone (`install` warns).
+- **`<workdir>\<name>.out.log`**: the JVM's console output, but only around
+  the edges. Applications log to their own files, so while the app runs
+  normally nothing is written here.
+  - Startup: output is written for `--startup-window` after each start
+    (default 2 minutes, `0` = none), then a marker says it stopped.
+    This is where bootstrap errors show up before the application's own
+    logging is configured.
+  - Running: the last 64 KB are kept in memory only.
+  - Stop requested: a marker, then all output until the JVM exits.
+  - Unexpected exit: the in-memory tail is written out first.
+  - Every exit, requested or not, ends with `--- pyjacket: JVM exited, exit code N ---`.
+    A JVM that fails to start gets the same line with the error instead.
+
+  Each start appends a `--- pyjacket: JVM starting <time> ---` line, so a crash
+  loop keeps its history. The file is capped: when it passes 10 MB it is rolled
+  to `<name>.out.log.1`, replacing the previous backup.
+
+## Failure handling
+
+`install` sets SCM recovery to restart the service 10 seconds after each of the
+first three failures, with the failure count reset after one day. Recovery also
+applies to non-crash failures, because the wrapper reports an unexpected JVM
+exit (even with exit code 0) as a service-specific error. After the third
+failure the service stays down until it is started again. Change this with
+`sc.exe failure` if you want different behavior.
+
+The preshutdown timeout is set to the stop timeout plus 10 seconds, so a
+machine shutdown waits for the JVM's shutdown hooks.
+
+## Updating a JAR
+
+No reinstall needed. The registration points at the path, not the contents:
+
+```
+python pyjacket.py stop MyApp
+copy /y new-myapp.jar C:\Services\MyApp\myapp.jar
+python pyjacket.py start MyApp
+```
+
+Reinstall (`uninstall`, then `install`) only to change launch parameters or to
+point the service at a different Python or a different copy of `pyjacket.py`.
+
+## Installation
+
+1. Install Python for all users, or unpack the python.org embeddable zip, in a
+   directory outside any user profile.
+2. Copy `pyjacket.py` to an admin-only directory such as
+   `C:\Program Files\pyjacket\`. Administrators write, the service account
+   reads and executes. Anyone who can write that file or the Python directory
+   can run code as the service.
+3. From an elevated prompt, run `install` with that Python and that copy of the
+   script.
+
+`install` stores the absolute path of the `pyjacket.py` it was run from (symlinks
+resolved) and of the Python given by `--python` (default: the interpreter that
+runs `install`). To upgrade pyjacket, stop the services, replace the file and
+start them again. Registrations from an older version keep working as long as
+their flags are still understood.
+
+## Design
+
+| Module                        | Responsibility                    |
+| ----------------------------- | --------------------------------- |
+| `subprocess`, `threading`     | JVM process execution             |
+| `ctypes` (advapi32, kernel32) | Service lifecycle and registration, job object, console Ctrl+C |
+| `winreg`                      | Event log source registration     |
+| `ReportEventW`                | Wrapper diagnostics               |
+
+Things that matter:
+
+- **Graceful shutdown.** Don't kill the JVM. Shutdown hooks must run. The JVM
+  gets a hidden console of its own and receives CTRL_C on it.
+- **Process ownership.** The wrapper runs inside a kill-on-close Job Object, so
+  the JVM can't be orphaned.
+- **Crash propagation.** Unexpected JVM exit is reported as a service failure;
+  Windows recovery actions handle restarts.
+- **Working directory.** Set explicitly to the JAR's directory, never System32.
+- **Bootstrap diagnostics.** Errors before the application's logging is up are
+  captured in a size-capped `<name>.out.log` without interfering with
+  application logging.
+- **No import-time side effects on other platforms.** The Windows bindings load
+  on first use, so the pure logic imports and is tested on any OS.
+
+## Non-goals
+
+- No embedded watchdog. Use SCM recovery.
+- No logging framework. Wrapper diagnostics go to the Windows Event Log.
+- No YAML/JSON/TOML configuration.
+- No knowledge of any particular Java framework.
+- No installer, no packaging. It is one file.
+
+## Testing
+
+Unit tests run anywhere:
+
+```
+python3 -m unittest discover -s tests
+```
+
+The service behavior needs a real Windows machine:
+
+```
+scripts/bundle.sh        # writes dist/pyjacket-test-bundle.zip
+```
+
+Unzip it on Windows (Python 3 and a Java 11+ runtime) and run `test.ps1` in an
+elevated PowerShell. It installs a test service through the CLI and checks
+graceful stop, restart, crash recovery, orphan prevention, `status`, refusal
+of foreign services and `uninstall`. Pass `-Python C:\path\to\python.exe` and
+`-Java C:\path\to\java.exe` if they are not on `PATH`.
+
+CI runs the unit tests on Linux and Windows and the same integration script on
+GitHub's hosted Windows runners (Windows PowerShell 5.1, Python 3.14,
+Temurin 17).
+
+`scripts/bundle-probe.sh` builds the original ctypes feasibility probe
+(`probe/`), kept for reference.
