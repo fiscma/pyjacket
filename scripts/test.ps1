@@ -160,6 +160,7 @@ Copy-Item (Join-Path $PSScriptRoot "pyjacket.py"), (Join-Path $PSScriptRoot "hoo
 Cleanup
 Remove-Item (Join-Path $WorkDir "hook.txt"), (Join-Path $WorkDir "crash"), "$outLog*" -ErrorAction SilentlyContinue
 
+$testStart = Get-Date
 try {
     # --- 0. install ------------------------------------------------------
     Write-Host "`n0. install"
@@ -214,6 +215,7 @@ try {
     Write-Host "`n1. graceful stop"
     $r = Pyjacket @("start", $ServiceName)
     Check "start succeeded" ($r.Code -eq 0)
+    if ($r.Code -ne 0) { Write-Host $r.Text }
     Check "JVM started" (WaitFor { LastJavaPid } 15)
     $m = @(Marker)
     Check "app args arrived" (@($m -match "args alpha beta gamma").Count -gt 0)
@@ -262,7 +264,7 @@ try {
 
     # --- 2. restart ------------------------------------------------------
     Write-Host "`n2. restart"
-    Remove-Item (Join-Path $WorkDir "hook.txt")
+    Remove-Item (Join-Path $WorkDir "hook.txt") -ErrorAction SilentlyContinue
     Pyjacket @("start", $ServiceName) | Out-Null
     Check "JVM started" (WaitFor { LastJavaPid } 15)
     $first = LastJavaPid
@@ -336,6 +338,16 @@ try {
     Check "status reports not installed" ($st.Code -ne 0)
 }
 finally {
+    if ($failed) {
+        Write-Host "`n--- event log ($ServiceName) ---"
+        Get-WinEvent -FilterHashtable @{ LogName = "Application"; ProviderName = $ServiceName } -MaxEvents 20 -ErrorAction SilentlyContinue |
+            ForEach-Object { "$($_.TimeCreated) $($_.LevelDisplayName): $($_.Message)" }
+        Write-Host "--- Service Control Manager ---"
+        Get-WinEvent -FilterHashtable @{ LogName = "System"; ProviderName = "Service Control Manager"; StartTime = $testStart } -MaxEvents 20 -ErrorAction SilentlyContinue |
+            ForEach-Object { "$($_.TimeCreated) $($_.Id): $($_.Message)" }
+        Write-Host "--- out.log ---"
+        Get-Content $outLog -Tail 40 -ErrorAction SilentlyContinue
+    }
     Cleanup
     Write-Host "`nLogs: $outLog, $(Join-Path $WorkDir 'hook.txt')"
 }
