@@ -173,7 +173,7 @@ try {
     Check "service registered" (ServiceExists)
     $again = Pyjacket @("install", "--name", $ServiceName, "--jar", (Join-Path $WorkDir "hook.jar"), "--java", $JavaPath)
     Check "second install is refused" ($again.Code -ne 0)
-    Check "no profile warning for a script outside the user profile" (-not ($again.Text -match "inside a user profile"))
+    Check "no profile warning for a script outside the user profile" (-not ($again.Text -match "warning: pyjacket\.py is inside"))
     $bin = ScExe @("qc", $ServiceName)
     Check "binary path is python -I pyjacket.py run" ($bin -match "-I .*pyjacket\.py.* run --name")
     Check "event source registered" (Test-Path $sourceKey)
@@ -293,7 +293,7 @@ try {
         if ($r0 -ge 0) { $winIdx = IndexOfLine $lines "startup window \(20s\) over" $r0 }
     }
     if (($u -gt 0) -and ($winIdx -gt 0) -and ($winIdx -lt $u)) {
-        $before = @(TickNumbers @($lines[0..($winIdx - 1)]))
+        $before = @(TickNumbers @($lines[$r0..($winIdx - 1)]))
         $dumped = @()
         for ($i = $u + 1; $i -lt $lines.Count; $i++) {
             if ($lines[$i] -match "^tick (\d+)$") { $dumped += [int]$Matches[1] } else { break }
@@ -320,15 +320,18 @@ try {
 
     # --- 4. wrapper killed -> no orphan ----------------------------------
     Write-Host "`n4. no orphaned JVM"
+    [void](WaitFor { $s = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'"; $s.State -eq "Running" -and $s.ProcessId -gt 0 } 30)
     $javaPid = LastJavaPid
     $wrapperPid = (Get-CimInstance Win32_Service -Filter "Name='$ServiceName'").ProcessId
-    Stop-Process -Id $wrapperPid -Force
+    Check "wrapper running with a pid" ($wrapperPid -gt 0)
+    if ($wrapperPid -gt 0) { Stop-Process -Id $wrapperPid -Force }
     Check "java.exe $javaPid gone after wrapper was killed" (WaitFor { -not (Get-Process -Id $javaPid -ErrorAction SilentlyContinue) } 10)
+    # Recovery restarts the service 10s later. Wait for that so uninstall
+    # doesn't race it.
+    [void](WaitFor { $p = LastJavaPid; $p -and $p -ne $javaPid -and (Get-Service $ServiceName).Status -eq "Running" } 30)
 
     # --- 5. uninstall ----------------------------------------------------
     Write-Host "`n5. uninstall"
-    # Recovery may be restarting the service after test 4.
-    Start-Sleep 4
     $r = Pyjacket @("uninstall", $ServiceName)
     Check "uninstall succeeded" ($r.Code -eq 0)
     if ($r.Code -ne 0) { Write-Host $r.Text }
