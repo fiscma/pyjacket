@@ -1042,9 +1042,11 @@ def _win():
 
     for cls in (SERVICE_STATUS, SERVICE_STATUS_PROCESS, QUERY_SERVICE_CONFIGW, SC_ACTION,
                 SERVICE_FAILURE_ACTIONSW, SERVICE_DESCRIPTIONW,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, SERVICE_MAIN, HANDLER_EX,
-                SERVICE_TABLE_ENTRY):
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, SERVICE_TABLE_ENTRY):
         setattr(ns, cls.__name__, cls)
+    # WINFUNCTYPE classes are all named "WinFunctionType"; set them by hand.
+    ns.SERVICE_MAIN = SERVICE_MAIN
+    ns.HANDLER_EX = HANDLER_EX
 
     a = ctypes.WinDLL("advapi32", use_last_error=True)
     k = ctypes.WinDLL("kernel32", use_last_error=True)
