@@ -40,6 +40,7 @@ DEFAULT_STOP_TIMEOUT = 30.0  # seconds
 DEFAULT_STARTUP_WINDOW = 120.0  # seconds
 MAX_LOG_SIZE = 10 << 20
 RING_SIZE = 64 << 10
+LINE_CAP = 64 << 10  # longest partial line kept while looking for started-pattern
 RETRY_INTERVAL = 5.0  # rotate: how often a broken log file is reopened
 PIPE_WAIT = 5.0  # how long to wait for JVM output after the JVM is gone
 
@@ -56,7 +57,8 @@ STOP_MARGIN = 15.0
 USAGE = """usage:
   pyjacket.py install --name <name> --jar <path> [--display-name s] [--description s]
                       [--java path] [--python path] [--jvm-opt opt]... [--workdir dir]
-                      [--stop-timeout 30s] [--startup-window 2m] [--start auto|delayed|manual]
+                      [--stop-timeout 30s] [--startup-window 2m] [--started-pattern regex]
+                      [--start auto|delayed|manual]
                       [--env-file path] [--app-yml path] [--config file.toml]
                       [-- app args...]
   pyjacket.py start     <name>
@@ -280,6 +282,8 @@ class Config:
     stop_timeout: float = 0.0  # seconds
     # How long console output is logged after start. Zero disables it.
     startup_window: float = 0.0
+    # Optional regex. A console line matching it ends the startup window early.
+    started_pattern: str = ""
     jvm_opts: list = dataclasses.field(default_factory=list)
     app_args: list = dataclasses.field(default_factory=list)
     # Optional. env_file becomes -Denv=<path>, app_yml becomes
@@ -297,6 +301,8 @@ class Config:
             "--stop-timeout", format_duration(self.stop_timeout),
             "--startup-window", format_duration(self.startup_window),
         ]
+        if self.started_pattern:
+            args += ["--started-pattern", self.started_pattern]
         if self.env_file:
             args += ["--env-file", self.env_file]
         if self.app_yml:
@@ -355,8 +361,21 @@ class Config:
             raise Error("--stop-timeout must be positive")
         if self.startup_window < 0:
             raise Error("--startup-window must not be negative")
+        if self.started_pattern:
+            check_started_pattern(self.started_pattern)
+            if self.startup_window == 0:
+                raise Error("--started-pattern needs a startup window "
+                            "(--startup-window 0 disables startup logging)")
 
         self.java = resolve_java(self.java)
+
+
+def check_started_pattern(pattern):
+    """Raise Error unless pattern is a valid regular expression."""
+    try:
+        re.compile(pattern)
+    except re.error as e:
+        raise Error("invalid started-pattern %r: %s" % (pattern, e))
 
 
 def _resolve_file(label, path):
@@ -382,6 +401,8 @@ def add_launch_flags(fs):
            "grace period before the JVM is killed")
     fs.add("startup-window", "duration", DEFAULT_STARTUP_WINDOW,
            "how long JVM console output is logged after start (0 = not at all)")
+    fs.add("started-pattern", "str", "",
+           "regex; a console line matching it ends startup logging early")
     fs.add("jvm-opt", "list", None, "JVM option, repeatable")
     fs.add("env-file", "str", "", "env file, passed to the JVM as -Denv=<path>")
     fs.add("app-yml", "str", "",
@@ -391,7 +412,8 @@ def add_launch_flags(fs):
 # Keys of a --config file. Flag names without dashes, plus app-args.
 CONFIG_PATH_KEYS = ("jar", "java", "python", "workdir", "env-file", "app-yml")
 CONFIG_STR_KEYS = CONFIG_PATH_KEYS + (
-    "name", "display-name", "description", "start", "stop-timeout", "startup-window")
+    "name", "display-name", "description", "start", "stop-timeout", "startup-window",
+    "started-pattern")
 CONFIG_LIST_KEYS = ("jvm-opt", "app-args")
 
 
@@ -415,6 +437,11 @@ def _check_config_table(path, table, base, where=""):
                 except ValueError as e:
                     raise Error("config: %s: %sinvalid value %r for %s: %s"
                                 % (path, where, val, key, e))
+            elif key == "started-pattern":
+                try:
+                    check_started_pattern(val)
+                except Error as e:
+                    raise Error("config: %s: %s%s" % (path, where, e))
             elif key == "start" and val not in (START_AUTO, START_DELAYED, START_MANUAL):
                 raise Error("config: %s: %sinvalid start type %r (auto, delayed or manual)"
                             % (path, where, val))
@@ -548,6 +575,7 @@ def config_from_flags(fs, rest, args):
     c = Config(
         name=v["name"], jar=v["jar"], java=v["java"], workdir=v["workdir"],
         stop_timeout=v["stop-timeout"], startup_window=v["startup-window"],
+        started_pattern=v["started-pattern"],
         jvm_opts=list(v["jvm-opt"]), env_file=v["env-file"], app_yml=v["app-yml"],
     )
     n = len(rest)
@@ -917,7 +945,9 @@ class LifecycleWriter:
     shutdown.
 
     Phases:
-      startup   from starting() until the window elapses: output is written through.
+      startup   from starting() until the window elapses, or until a line
+                matches the started pattern, if there is one: output is
+                written through.
       running   nothing is written; the last 64 KB are kept in memory.
       stopping  after stop_requested(): output is written through until exit.
 
@@ -928,9 +958,14 @@ class LifecycleWriter:
     service thread switches phases. write() never fails.
     """
 
-    def __init__(self, dst, window, now=None, after_func=None):
+    def __init__(self, dst, window, now=None, after_func=None, pattern=None, warn=None):
         self._dst = dst
         self._window = window
+        self._pattern = re.compile(pattern) if pattern else None
+        self._warn = warn  # called with a message when the pattern was not seen
+        self._line_buf = bytearray()  # the unfinished last line, while matching
+        self._skip = False  # discarding the rest of an over-long line
+        self._t0 = None
         self._now = now or _now
         self._after = after_func or _after
         self._lock = threading.Lock()
@@ -944,7 +979,8 @@ class LifecycleWriter:
         window is driven by a timer, so the "output suppressed" marker appears
         even if the JVM is silent at that moment."""
         with self._lock:
-            self._marker("JVM starting %s", rfc3339(self._now()))
+            self._t0 = self._now()
+            self._marker("JVM starting %s", rfc3339(self._t0))
             if self._window <= 0:
                 self._phase = _RUNNING
                 return
@@ -956,16 +992,73 @@ class LifecycleWriter:
             if self._phase != _STARTUP:
                 return
             self._phase = _RUNNING
+            self._line_buf = bytearray()
             self._marker("startup window (%s) over, console output suppressed until shutdown",
                          format_duration(self._window))
+            warn = self._warn if self._pattern is not None else None
+        # Outside the lock: the Event Log call must not hold up write().
+        if warn is not None:
+            try:
+                warn("start pattern not seen within %s" % format_duration(self._window))
+            except Exception:
+                pass
 
     def write(self, p):
         with self._lock:
-            if self._phase in (_STARTUP, _STOPPING):
+            if self._phase == _STARTUP:
+                n = self._scan(p) if self._pattern is not None else -1
+                if n < 0:
+                    self._raw(p)
+                else:
+                    # Up to and including the matching line, then the marker;
+                    # the rest of the chunk is already running-phase output.
+                    self._raw(p[:n])
+                    self._cancel_timer()
+                    self._phase = _RUNNING
+                    self._line_buf = bytearray()
+                    elapsed = (self._now() - self._t0).total_seconds()
+                    self._marker("application started after %s (matched started-pattern)",
+                                 format_duration(round(max(elapsed, 0.0), 1)))
+                    self._ring.write(p[n:])
+            elif self._phase == _STOPPING:
                 self._raw(p)
             elif self._phase == _RUNNING:
                 self._ring.write(p)
         return len(p)
+
+    def _test(self, line):
+        text = line.decode("utf-8", errors="replace").rstrip("\r")
+        return self._pattern.search(text) is not None
+
+    def _scan(self, p):
+        """Feed output to the line matcher. Returns the offset in p just past
+        the matching line's newline, or len(p) if an over-long unfinished line
+        matches, or -1. Only complete lines are matched; an unfinished line is
+        kept (at most LINE_CAP bytes). A longer line is matched on its first
+        LINE_CAP bytes and the rest of it is discarded up to its newline."""
+        buf = self._line_buf
+        pos = 0
+        while True:
+            i = p.find(b"\n", pos)
+            if i < 0:
+                break
+            if self._skip:
+                self._skip = False
+            else:
+                line = bytes(buf) + p[pos:i]
+                buf.clear()
+                if self._test(line[:LINE_CAP]):
+                    return i + 1
+            pos = i + 1
+        if not self._skip:
+            buf += p[pos:]
+            if len(buf) > LINE_CAP:
+                line = bytes(buf[:LINE_CAP])
+                buf.clear()
+                self._skip = True
+                if self._test(line):
+                    return len(p)
+        return -1
 
     def stop_requested(self):
         """Mark the start of a requested shutdown. From here on output is
@@ -975,6 +1068,7 @@ class LifecycleWriter:
                 return
             self._cancel_timer()
             self._phase = _STOPPING
+            self._line_buf = bytearray()
             self._ring.reset()
             self._marker("stop requested %s", rfc3339(self._now()))
 
@@ -1038,6 +1132,9 @@ class NopLogger:
     def infof(self, fmt, *args):
         pass
 
+    def warnf(self, fmt, *args):
+        pass
+
     def errorf(self, fmt, *args):
         pass
 
@@ -1059,6 +1156,9 @@ class StderrLogger:
     def infof(self, fmt, *args):
         self._line("", fmt, args)
 
+    def warnf(self, fmt, *args):
+        self._line("warning: ", fmt, args)
+
     def errorf(self, fmt, *args):
         self._line("error: ", fmt, args)
 
@@ -1066,7 +1166,9 @@ class StderrLogger:
 # Event IDs are fixed; the message text carries the detail.
 EVENT_INFO = 1
 EVENT_ERROR = 2
+EVENT_WARNING = 3
 EVENTLOG_ERROR_TYPE = 1
+EVENTLOG_WARNING_TYPE = 2
 EVENTLOG_INFORMATION_TYPE = 4
 
 
@@ -1084,6 +1186,9 @@ class EventLogger:
 
     def infof(self, fmt, *args):
         self._report(EVENTLOG_INFORMATION_TYPE, EVENT_INFO, fmt % args if args else fmt)
+
+    def warnf(self, fmt, *args):
+        self._report(EVENTLOG_WARNING_TYPE, EVENT_WARNING, fmt % args if args else fmt)
 
     def errorf(self, fmt, *args):
         self._report(EVENTLOG_ERROR_TYPE, EVENT_ERROR, fmt % args if args else fmt)
@@ -1578,7 +1683,8 @@ class ServiceHost:
 
         out = self._open_output()
         try:
-            console = LifecycleWriter(out, cfg.startup_window)
+            console = LifecycleWriter(out, cfg.startup_window, pattern=cfg.started_pattern,
+                                      warn=lambda msg: log.warnf("%s", msg))
             try:
                 return self._supervise(console)
             finally:
@@ -1899,7 +2005,8 @@ def _install_event_source(name):
         winreg.SetValueEx(k, "CustomSource", 0, winreg.REG_DWORD, 1)
         winreg.SetValueEx(k, "EventMessageFile", 0, winreg.REG_EXPAND_SZ, EVENT_MESSAGE_FILE)
         winreg.SetValueEx(k, "TypesSupported", 0, winreg.REG_DWORD,
-                          EVENTLOG_ERROR_TYPE | EVENTLOG_INFORMATION_TYPE)
+                          EVENTLOG_ERROR_TYPE | EVENTLOG_WARNING_TYPE
+                          | EVENTLOG_INFORMATION_TYPE)
 
 
 def _remove_event_source(name):
@@ -2028,6 +2135,8 @@ def service_status(name):
     out += "workdir:      %s\n" % lc.workdir
     out += "stop timeout: %s\n" % format_duration(lc.stop_timeout)
     out += "startup log:  %s\n" % format_duration(lc.startup_window)
+    if lc.started_pattern:
+        out += "start match:  %s\n" % lc.started_pattern
     if lc.env_file:
         out += "env file:     %s\n" % lc.env_file
     if lc.app_yml:
