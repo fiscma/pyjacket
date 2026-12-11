@@ -7,28 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+## [1.1.0] - 2026-12-11
 
-- Version and license are visible: `pyjacket.py version` prints a second line
-  `Licensed under Apache-2.0: <link to LICENSE at the release tag>`, the usage
-  text ends with the same line, and every service start (`run`) writes
-  `pyjacket X.Y.Z (Apache-2.0, <link>)` once to the Event Log and as a marker
-  line in `<name>.out.log` before `JVM starting`. Other commands print no
-  banner. The first line of `version` is unchanged.
-- `--started-pattern REGEX` (config key `started-pattern`): a regular
-  expression matched per line against the JVM's console output. The first
-  match ends startup logging in `<name>.out.log` early (the matching line is
-  still written, followed by an `application started after ...` marker).
-  `--startup-window` stays the upper bound; if the pattern was not seen by
-  then, a warning `start pattern not seen within <window>` goes to the
-  Windows Event Log. The pattern is stored in the service binary path and
-  shown by `status`. Invalid regular expressions, and a pattern combined
-  with `--startup-window 0`, are rejected at `install` and `run`.
-
-## [1.0.0] - 2026-12-11
-
-First release. Port of [gojacket](https://github.com/fiscma/gojacket) to a
-single Python file (standard library only).
+First release (1.0.0 was never tagged). Port of
+[gojacket](https://github.com/fiscma/gojacket) to a single Python file
+(standard library only). Licensed under Apache-2.0.
 
 ### Added
 
@@ -57,10 +40,22 @@ single Python file (standard library only).
   it (#3).
 - Several services in one `--config` file via `[service.<name>]` tables with
   shared top-level defaults (#5).
+- `--started-pattern REGEX` (config key `started-pattern`): a regular
+  expression matched per line against the JVM's console output. The first
+  match ends startup logging in `<name>.out.log` early (the matching line is
+  still written, followed by an `application started after ...` marker).
+  `--startup-window` stays the upper bound; if the pattern was not seen by
+  then, a warning `start pattern not seen within <window>` goes to the
+  Windows Event Log. The pattern is stored in the service binary path and
+  shown by `status`. Invalid regular expressions, and a pattern combined
+  with `--startup-window 0`, are rejected at `install` and `run`. (#11)
+- Version and license are visible: `pyjacket.py version` prints a second line
+  `Licensed under Apache-2.0: <link to LICENSE at the release tag>`, the usage
+  text ends with the same line, and every service start (`run`) writes
+  `pyjacket X.Y.Z (Apache-2.0, <link>)` once to the Event Log and as a marker
+  line in `<name>.out.log` before `JVM starting`. Other commands print no
+  banner. (#12)
+- Requires Python 3.11 or newer (`tomllib`).
 
-### Changed
-
-- Python 3.11 or newer is required (`tomllib`).
-
-[Unreleased]: https://github.com/fiscma/pyjacket/compare/v1.0.0...HEAD
-[1.0.0]: https://github.com/fiscma/pyjacket/releases/tag/v1.0.0
+[Unreleased]: https://github.com/fiscma/pyjacket/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/fiscma/pyjacket/releases/tag/v1.1.0
