@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Version and license are visible: `pyjacket.py version` prints a second line
+  `Licensed under Apache-2.0: <link to LICENSE at the release tag>`, the usage
+  text ends with the same line, and every service start (`run`) writes
+  `pyjacket X.Y.Z (Apache-2.0, <link>)` once to the Event Log and as a marker
+  line in `<name>.out.log` before `JVM starting`. Other commands print no
+  banner. The first line of `version` is unchanged.
 - `--started-pattern REGEX` (config key `started-pattern`): a regular
   expression matched per line against the JVM's console output. The first
   match ends startup logging in `<name>.out.log` early (the matching line is
