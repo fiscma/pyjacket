@@ -702,51 +702,61 @@ class MultiServiceTests(unittest.TestCase):
                               "..", "examples", "pyjacket.toml")
         defaults, services = pj.load_config_file(sample)
         self.assertEqual(sorted(services), ["Leistungsverrechnung-dev",
-                                            "Leistungsverrechnung-prod"])
+                                            "Leistungsverrechnung-prod",
+                                            "Stammdaten-Sync-prod"])
         self.assertNotIn("name", defaults)
         base = os.path.dirname(os.path.abspath(sample))
         # On POSIX C:\... is relative, so load_config_file joins it onto the
         # file's directory; compare against that.
         p = lambda v: os.path.normpath(os.path.join(base, v))  # noqa: E731
-        lv = r"C:\Services\Leistungsverrechnung"
-        app_args = ["leistungsverrechnung", "-username=hans",
-                    r"-filePath=C:\inputs\input.txt", r"-logById=C:\logs\log.txt"]
-        shared = {
-            "jar": p(lv + r"\leistungsverrechnung.jar"), "workdir": p(lv),
-            "description": "Leistungsverrechnung batch service", "start": "delayed",
-            "jvm-opt": ["-Xmx512m", "-Dfile.encoding=UTF-8"], "stop-timeout": "45s",
-            "app-args": app_args,
-        }
-        self.assertEqual(defaults, shared)
+        spring = r"Started \S+ in [0-9.]+ seconds"
+        common = ["-Dfile.encoding=UTF-8", "-Duser.timezone=Europe/Berlin"]
+        dev = r"C:\Services\dev\Leistungsverrechnung"
+        prod = r"C:\Services\prod\Leistungsverrechnung"
+        sync = r"C:\Services\prod\StammdatenSync"
         expected = {
             "Leistungsverrechnung-dev": dict(
-                shared, **{"display-name": "Leistungsverrechnung (dev)",
-                           "env-file": p(lv + r"\dev.env"),
-                           "app-yml": p(lv + r"\application-dev.yml")}),
+                jar=p(dev + r"\leistungsverrechnung.jar"), workdir="",  # JAR dir at resolve()
+                env_file=p(dev + r"\dev.env"), app_yml=p(dev + r"\application.yml"),
+                jvm_opts=["-Xms256m", "-Xmx512m"] + common,
+                app_args=["leistungsverrechnung", "-username=hans",
+                          r"-filePath=C:\Services\dev\inputs\input.txt",
+                          r"-logById=C:\Services\dev\logs\log.txt"],
+                startup_window=180.0, started_pattern=spring,
+                start="manual", display="Leistungsverrechnung (dev)"),
             "Leistungsverrechnung-prod": dict(
-                shared, **{"display-name": "Leistungsverrechnung (prod)",
-                           "env-file": p(lv + r"\prod.env"),
-                           "app-yml": p(lv + r"\application-prod.yml"),
-                           "jvm-opt": ["-Xmx2g", "-Dfile.encoding=UTF-8"],
-                           "startup-window": "5m"}),
+                jar=p(prod + r"\leistungsverrechnung.jar"), workdir="",
+                env_file=p(prod + r"\prod.env"), app_yml=p(prod + r"\application.yml"),
+                jvm_opts=["-Xms1g", "-Xmx2g"] + common + [
+                    "-XX:+HeapDumpOnOutOfMemoryError",
+                    r"-XX:HeapDumpPath=C:\Services\prod\Leistungsverrechnung\dumps"],
+                app_args=["leistungsverrechnung", "-username=svc-lv",
+                          r"-filePath=\\fileserver\lv\inputs\input.txt",
+                          r"-logById=C:\Services\prod\logs\log.txt"],
+                startup_window=300.0, started_pattern=spring,
+                start="delayed", display="Leistungsverrechnung (prod)"),
+            "Stammdaten-Sync-prod": dict(
+                jar=p(sync + r"\stammdaten-sync.jar"), workdir=p(sync + r"\work"),
+                env_file="", app_yml="",
+                jvm_opts=["-Xmx768m"] + common + ["-Dsync.schedule=0 30 2 * * *"],
+                app_args=[], startup_window=120.0, started_pattern="",
+                start="delayed", display="Stammdaten Sync (prod)"),
         }
+        java = p(r"C:\Program Files\Java\jdk-21\bin\java.exe")
         for name, want in expected.items():
             with self.subTest(name):
-                self.assertEqual(dict(defaults, **services[name]), want)
                 c, fs = self.parse(["--config", sample, "--name", name],
                                    install=True, choose=self.never)
                 self.assertEqual(c.name, name)
-                self.assertEqual(c.jar, want["jar"])
-                self.assertEqual(c.workdir, want["workdir"])
-                self.assertEqual(c.env_file, want["env-file"])
-                self.assertEqual(c.app_yml, want["app-yml"])
-                self.assertEqual(c.jvm_opts, want["jvm-opt"])
-                self.assertEqual(c.app_args, app_args)
+                self.assertEqual(c.java, java)
+                for attr in ("jar", "workdir", "env_file", "app_yml", "jvm_opts",
+                             "app_args", "startup_window", "started_pattern"):
+                    self.assertEqual(getattr(c, attr), want[attr], attr)
                 self.assertEqual(c.stop_timeout, 45.0)
-                self.assertEqual(fs.values["start"], "delayed")
-                self.assertEqual(fs.values["display-name"], want["display-name"])
-                self.assertEqual(c.startup_window,
-                                 300.0 if name.endswith("prod") else pj.DEFAULT_STARTUP_WINDOW)
+                self.assertEqual(fs.values["start"], want["start"])
+                self.assertEqual(fs.values["display-name"], want["display"])
+                # The sample must survive the round trip through the binary path.
+                self.assertEqual(pj.parse_args(c.args()).args(), c.args())
 
     def test_bare_separator_clears_app_args(self):
         cfg = self.write(MULTI)
