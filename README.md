@@ -65,6 +65,7 @@ Run these from an elevated prompt.
 | `--workdir`          | Working directory. Default: the JAR's directory.                     |
 | `--stop-timeout`     | How long the JVM gets to shut down before it is killed. Default `30s`. |
 | `--startup-window`   | How long JVM console output is logged after start. Default `2m`, `0` = not at all. |
+| `--started-pattern`  | Regex matched per line against JVM console output. The first match ends startup logging early, see below. Default: none (log for the whole `--startup-window`). Needs a startup window above `0`. |
 | `--env-file`         | Env file, passed to the JVM as `-Denv=<path>`. Made absolute, must exist. |
 | `--app-yml`          | Extra Spring config file (Spring Boot only), passed to the application as `--spring.config.additional-location=file:<path>`. Made absolute, must exist. The path must not contain commas, Spring splits the location list on them. |
 | `--config`           | TOML file with any of these parameters, see below. Not stored.       |
@@ -100,7 +101,7 @@ pyjacket only manages services whose binary path looks like
 `--config dev.toml` (on `install` and `run`) reads parameters from a TOML
 file. Keys are the long flag names without dashes: `name`, `jar`,
 `display-name`, `description`, `java`, `python`, `jvm-opt` (array), `workdir`,
-`stop-timeout` (string, e.g. `"45s"`), `startup-window`, `start`, `env-file`,
+`stop-timeout` (string, e.g. `"45s"`), `startup-window`, `started-pattern`, `start`, `env-file`,
 `app-yml`, `app-args` (array). The action is never in the file.
 
 Sample `dev.toml` with every key (all but `name` and `jar` are optional):
@@ -136,6 +137,7 @@ app-args = [
 # Timing
 stop-timeout   = "45s"   # default 30s
 startup-window = "5m"    # default 2m, "0" = no startup logging
+started-pattern = 'Started \S+ in [0-9.]+ seconds'   # optional, ends startup logging early
 ```
 
 ```
@@ -242,6 +244,17 @@ through.
     (default 2 minutes, `0` = none), then a marker says it stopped.
     This is where bootstrap errors show up before the application's own
     logging is configured.
+  - With `--started-pattern`, startup logging ends at the first console line
+    that matches the regex (Python `re.search`, per line): that line is
+    written, then `--- pyjacket: application started after 8.1s (matched started-pattern) ---`,
+    then output is suppressed as usual. For Spring Boot use
+    `--started-pattern "Started \S+ in [0-9.]+ seconds"`. `--startup-window` stays the
+    upper bound; if the pattern was not seen by then, the usual window marker
+    is written and a warning `start pattern not seen within <window>` goes to
+    the Event Log. The regex runs on every line logged during startup, so keep
+    it simple (no patterns prone to catastrophic backtracking). Only complete lines are matched, lines longer than 64 KB
+    are cut. An invalid regex, or a pattern with `--startup-window 0`, is an
+    error at `install`.
   - Running: the last 64 KB are kept in memory only.
   - Stop requested: a marker, then all output until the JVM exits.
   - Unexpected exit: the in-memory tail is written out first.

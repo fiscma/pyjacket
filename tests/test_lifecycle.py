@@ -20,12 +20,13 @@ class Sink:
 
 
 class Fake:
-    def __init__(self, window):
+    def __init__(self, window, pattern=None):
         self.out = Sink()
+        self.warnings = []
+        self.clock = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
         self.fire = None
         self.stops = 0
         self.delay = None
-        clock = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 
         def after(d, fn):
             self.delay, self.fire = d, fn
@@ -35,11 +36,170 @@ class Fake:
 
             return cancel
 
-        self.w = pj.LifecycleWriter(self.out, window, now=lambda: clock, after_func=after)
+        self.w = pj.LifecycleWriter(self.out, window, now=lambda: self.clock, after_func=after,
+                                  pattern=pattern, warn=self.warnings.append)
 
 
 def w(f, text):
     f.w.write(text.encode())
+
+
+PAT = r"Started \S+ in [0-9.]+ seconds"
+STARTED = "application started after %s (matched started-pattern)"
+
+
+class StartedPatternTests(unittest.TestCase):
+    def started(self, f, dur="8.1s"):
+        return STARTED % dur in f.out.text()
+
+    def test_match_in_one_chunk(self):
+        f = Fake(120.0, PAT)
+        f.w.starting()
+        w(f, "boot\n")
+        f.clock += timedelta(seconds=8.123)
+        w(f, "Started App in 8.123 seconds (process running for 9.1)\nnext\n")
+        w(f, "hidden\n")
+        got = f.out.text()
+        self.assertTrue(self.started(f), got)
+        # Up to the matching line, then the marker; the rest is suppressed.
+        self.assertLess(got.index("Started App"), got.index("application started"))
+        self.assertNotIn("next", got)
+        self.assertNotIn("hidden", got)
+        self.assertEqual(f.stops, 1)
+        self.assertEqual(f.warnings, [])
+        f.fire()  # a late timer is a no-op
+        self.assertNotIn("startup window", f.out.text())
+        self.assertEqual(f.warnings, [])
+
+    def test_marker_directly_after_matching_line(self):
+        f = Fake(120.0, PAT)
+        f.w.starting()
+        w(f, "a\nStarted App in 1.0 seconds\nmore 1\nmore 2\n")
+        got = f.out.text()
+        i = got.index("Started App in 1.0 seconds\n") + len("Started App in 1.0 seconds\n")
+        self.assertTrue(got[i:].startswith("--- pyjacket: application started"), got)
+        self.assertNotIn("more", got)
+        # The remainder went to the tail and is dumped on an unexpected exit.
+        f.w.exited("exit code 1", True)
+        self.assertIn("more 1\nmore 2\n", f.out.text())
+
+    def test_multibyte_char_split_across_chunks(self):
+        f = Fake(120.0, "gr\u00fc\u00dfe$")
+        f.w.starting()
+        data = "gr\u00fc\u00dfe\n".encode("utf-8")
+        f.w.write(data[:3])  # splits the u-umlaut
+        self.assertNotIn(b"application started", f.out.data)
+        f.w.write(data[3:])
+        self.assertIn(b"application started", f.out.data)
+
+    def test_overlong_line_continuation_is_not_a_line_start(self):
+        f = Fake(120.0, "^Started")
+        f.w.starting()
+        w(f, "x" * (100 << 10))
+        w(f, "Started x")
+        self.assertNotIn("application started", f.out.text())
+        w(f, "\nStarted y\n")  # a real line start again
+        self.assertIn("application started", f.out.text())
+
+    def test_match_across_chunks(self):
+        f = Fake(120.0, PAT)
+        f.w.starting()
+        for part in ["Star", "ted App in 8.", "123 sec", "onds (x)", "\n", "hidden\n"]:
+            w(f, part)
+        got = f.out.text()
+        self.assertIn("application started", got)
+        self.assertNotIn("hidden", got)
+
+    def test_crlf(self):
+        f = Fake(120.0, r"^Started \S+ in [0-9.]+ seconds$")
+        f.w.starting()
+        w(f, "Started App in 1.5 seconds\r\n")
+        self.assertIn("application started", f.out.text())
+
+    def test_no_newline_yet_no_match(self):
+        f = Fake(120.0, PAT)
+        f.w.starting()
+        w(f, "Started App in 1.5 seconds")
+        self.assertNotIn("application started", f.out.text())
+        w(f, "\n")
+        self.assertIn("application started", f.out.text())
+
+    def test_invalid_utf8_is_tolerated(self):
+        f = Fake(120.0, "ready")
+        f.w.starting()
+        f.w.write(b"\xff\xfe junk\nready\n")
+        self.assertIn(b"application started", f.out.data)
+
+    def test_no_match_before_window_end(self):
+        f = Fake(30.0, PAT)
+        f.w.starting()
+        w(f, "something else\n")
+        f.fire()
+        w(f, "Started App in 1.0 seconds\n")
+        got = f.out.text()
+        self.assertIn("startup window (30s) over", got)
+        self.assertNotIn("application started", got)
+        self.assertNotIn("Started App", got)
+        self.assertEqual(f.warnings, ["start pattern not seen within 30s"])
+
+    def test_no_warning_without_pattern(self):
+        f = Fake(30.0)
+        f.w.starting()
+        f.fire()
+        self.assertEqual(f.warnings, [])
+
+    def test_match_after_stop_requested_ignored(self):
+        f = Fake(120.0, PAT)
+        f.w.starting()
+        f.w.stop_requested()
+        w(f, "Started App in 1.0 seconds\n")
+        got = f.out.text()
+        self.assertIn("Started App", got)  # shutdown output is written through
+        self.assertNotIn("application started", got)
+
+    def test_match_after_suppression_ignored(self):
+        f = Fake(120.0, PAT)
+        f.w.starting()
+        w(f, "Started App in 1.0 seconds\n")
+        n = f.out.text().count("application started")
+        w(f, "Started App in 2.0 seconds\n")
+        self.assertEqual(f.out.text().count("application started"), n)
+
+    def test_unexpected_exit_during_startup(self):
+        f = Fake(120.0, PAT)
+        f.w.starting()
+        w(f, "boom\n")
+        f.w.exited("exit code 1", True)
+        got = f.out.text()
+        self.assertIn("exited unexpectedly during the startup window", got)
+        self.assertEqual(f.warnings, [])
+
+    def test_unexpected_exit_after_match_dumps_tail(self):
+        f = Fake(120.0, PAT)
+        f.w.starting()
+        w(f, "Started App in 1.0 seconds\n")
+        w(f, "after start\n")
+        f.w.exited("exit code 1", True)
+        got = f.out.text()
+        self.assertIn("JVM exited unexpectedly, last", got)
+        self.assertIn("after start\n", got)
+
+    def test_long_line_is_capped(self):
+        f = Fake(120.0, "needle")
+        f.w.starting()
+        for _ in range(10):
+            w(f, "x" * pj.LINE_CAP)
+        self.assertLessEqual(len(f.w._line_buf), pj.LINE_CAP)
+        w(f, "\n")
+        w(f, "\nneedle\n")
+        self.assertIn("application started", f.out.text())
+
+    def test_without_pattern_unchanged(self):
+        f = Fake(120.0)
+        f.w.starting()
+        w(f, "Started App in 1.0 seconds\n")
+        self.assertNotIn("application started", f.out.text())
+        self.assertEqual(f.w._line_buf, bytearray())
 
 
 class LifecycleTests(unittest.TestCase):

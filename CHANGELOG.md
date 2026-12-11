@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `--started-pattern REGEX` (config key `started-pattern`): a regular
+  expression matched per line against the JVM's console output. The first
+  match ends startup logging in `<name>.out.log` early (the matching line is
+  still written, followed by an `application started after ...` marker).
+  `--startup-window` stays the upper bound; if the pattern was not seen by
+  then, a warning `start pattern not seen within <window>` goes to the
+  Windows Event Log. The pattern is stored in the service binary path and
+  shown by `status`. Invalid regular expressions, and a pattern combined
+  with `--startup-window 0`, are rejected at `install` and `run`.
+
 ## [1.0.0] - 2026-12-11
 
 First release. Port of [gojacket](https://github.com/fiscma/gojacket) to a

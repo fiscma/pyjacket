@@ -7,6 +7,7 @@ Integration test of the pyjacket CLI against the real Service Control Manager:
   - a JVM crash is reported as a service failure and SCM restarts it
   - killing the wrapper doesn't leave an orphaned java.exe
   - status shows the stored launch configuration
+  - --started-pattern ends startup logging at the matching console line
   - uninstall removes the service and the event source
 
 Expects pyjacket.py and hook.jar next to this script. Needs a Python 3 and a
@@ -27,6 +28,8 @@ $outLog = Join-Path $WorkDir "$ServiceName.out.log"
 $ForeignName = "$ServiceName-foreign"
 $WarnDir = Join-Path $env:USERPROFILE "pyjacket-warn-test"
 $sourceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\$ServiceName"
+$BadName = "$ServiceName-bad"
+$badSourceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\$BadName"
 
 function Check([string]$what, [bool]$ok) {
     if ($ok) { Write-Host "PASS  $what" -ForegroundColor Green }
@@ -134,6 +137,10 @@ function Cleanup {
     if (Get-Service $ForeignName -ErrorAction SilentlyContinue) {
         ScExe @("delete", $ForeignName) | Out-Null
     }
+    if (Get-Service $BadName -ErrorAction SilentlyContinue) {
+        ScExe @("delete", $BadName) | Out-Null
+    }
+    if (Test-Path $badSourceKey) { Remove-Item $badSourceKey -Force -ErrorAction SilentlyContinue }
     if (ServiceExists) {
         $r = Pyjacket @("uninstall", $ServiceName)
         if ($r.Code -ne 0) {
@@ -329,6 +336,55 @@ try {
     # Recovery restarts the service 10s later. Wait for that so uninstall
     # doesn't race it.
     [void](WaitFor { $p = LastJavaPid; $p -and $p -ne $javaPid -and (Get-Service $ServiceName).Status -eq "Running" } 30)
+
+    # --- 4b. started pattern ---------------------------------------------
+    # Reinstall with a pattern that matches the app's third tick line. Output
+    # up to and including that line is logged, the marker follows, later
+    # ticks are suppressed long before the 60s window ends.
+    Write-Host "`n4b. started pattern"
+    $r = Pyjacket @("uninstall", $ServiceName)
+    Check "uninstall before reinstall succeeded" ($r.Code -eq 0)
+    Check "service removed before reinstall" (WaitFor { -not (ServiceExists) } 10)
+    Remove-Item "$outLog*" -ErrorAction SilentlyContinue
+    $r = Pyjacket @("install", "--name", $ServiceName, "--jar", (Join-Path $WorkDir "hook.jar"),
+        "--java", $JavaPath, "--stop-timeout", "30s", "--startup-window", "60s", "--start", "manual",
+        "--started-pattern", '^tick 3$')
+    Check "install with --started-pattern succeeded" ($r.Code -eq 0)
+    if ($r.Code -ne 0) { Write-Host $r.Text }
+    $st = Pyjacket @("status", $ServiceName)
+    Check "status shows the started pattern" ($st.Text.Contains('^tick 3$'))
+    $bad = Pyjacket @("install", "--name", $BadName, "--jar", (Join-Path $WorkDir "hook.jar"),
+        "--java", $JavaPath, "--started-pattern", "(unclosed")
+    Check "install refuses an invalid pattern, naming started-pattern" (($bad.Code -ne 0) -and ($bad.Text -match "started-pattern") -and -not (Get-Service $BadName -ErrorAction SilentlyContinue))
+    Check "refused install left no event source" (-not (Test-Path $badSourceKey))
+    $r = Pyjacket @("start", $ServiceName)
+    Check "start succeeded" ($r.Code -eq 0)
+    Check "started marker written" (WaitFor { @(@(OutLines) -match "application started after .* \(matched started-pattern\)").Count -gt 0 } 60)
+    Start-Sleep 4
+    $r = Pyjacket @("stop", $ServiceName)
+    Check "stop succeeded" ($r.Code -eq 0)
+    $lines = @(LastRunLines)
+    $startedIdx = IndexOfLine $lines "application started after"
+    $stopIdx = IndexOfLine $lines "pyjacket: stop requested"
+    Check "matching line is logged before the started marker" (($startedIdx -gt 0) -and ($lines[$startedIdx - 1] -match "^tick 3$"))
+    Check "window marker is absent (the pattern ended startup)" (@($lines -match "startup window .* over").Count -eq 0)
+    $later = 0
+    if (($startedIdx -ge 0) -and ($stopIdx -gt $startedIdx + 1)) {
+        $later = @(@($lines[($startedIdx + 1)..($stopIdx - 1)]) -match "^tick \d+$").Count
+    }
+    Check "stop marker written" ($stopIdx -gt 0)
+    Check "no console ticks between started marker and stop marker" (($startedIdx -ge 0) -and ($stopIdx -gt $startedIdx) -and ($later -eq 0))
+    # Only "no events found" may be swallowed; any other query error fails the check.
+    $queryOk = $true
+    $warnEvents = @()
+    try {
+        $warnEvents = @(Get-WinEvent -FilterHashtable @{ LogName = "Application"; ProviderName = $ServiceName } -ErrorAction Stop |
+            Where-Object { $_.Message -like "*start pattern not seen*" })
+    }
+    catch {
+        if ($_.FullyQualifiedErrorId -notmatch "NoMatchingEventsFound") { $queryOk = $false; Write-Host "event log query failed: $_" }
+    }
+    Check "no start pattern warning in the event log" ($queryOk -and ($warnEvents.Count -eq 0))
 
     # --- 5. uninstall ----------------------------------------------------
     Write-Host "`n5. uninstall"
