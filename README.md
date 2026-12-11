@@ -301,7 +301,9 @@ point the service at a different Python or a different copy of `pyjacket.py`.
 
 1. Install Python for all users, or unpack the python.org embeddable zip, in a
    directory outside any user profile.
-2. Copy `pyjacket.py` to an admin-only directory such as
+2. Download `pyjacket.py` from the
+   [latest release](https://github.com/fiscma/pyjacket/releases/latest) and
+   copy it to an admin-only directory such as
    `C:\Program Files\pyjacket\`. Administrators write, the service account
    reads and executes. Anyone who can write that file or the Python directory
    can run code as the service.
@@ -317,8 +319,8 @@ their flags are still understood.
 ## Versioning
 
 [Semantic Versioning 2.0.0](https://semver.org). `VERSION` in `pyjacket.py` is
-the single source of truth; `pyjacket.py version` prints it (with the license link). Changes are
-listed in [CHANGELOG.md](CHANGELOG.md).
+the single source of truth; `pyjacket.py version` prints it with the license
+link. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 Breaking (major):
 
@@ -337,7 +339,8 @@ Release steps:
 
 1. Set `VERSION` and move the `Unreleased` entries in `CHANGELOG.md` under the
    new version heading with its date (and fix the link references).
-2. Merge to `main`.
+2. Merge to `main` and wait for CI on `main` to pass (the release workflow
+   does not run the Windows integration test).
 3. `git tag vX.Y.Z && git push origin vX.Y.Z`
 
 The release workflow checks that the tag matches `VERSION`, runs the unit
