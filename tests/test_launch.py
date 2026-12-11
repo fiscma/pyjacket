@@ -26,6 +26,13 @@ ROUND_TRIP_CASES = {
     "app arg looks like separator": pj.Config(
         name="x", jar="a.jar", java="java.exe", workdir=".", stop_timeout=60.0,
         app_args=["--", "--jar", "other.jar"]),
+    "started pattern with special characters": pj.Config(
+        name="x", jar=r"D:\a.jar", java=r"D:\j\java.exe", workdir="D:\\",
+        stop_timeout=30.0, startup_window=60.0,
+        started_pattern=r'Started \S+ in [0-9.]+ seconds|"quoted" (a|b)\\ $'),
+    "started pattern starting with a dash": pj.Config(
+        name="x", jar="a.jar", java="java.exe", workdir=".", stop_timeout=30.0,
+        started_pattern="-- ready  "),
     "env file and app yml": pj.Config(
         name="x", jar=r"D:\a.jar", java=r"D:\j\java.exe", workdir="D:\\",
         stop_timeout=30.0, env_file=r"D:\My Env\dev.env", app_yml=r"D:\cfg dir\app.yml",
@@ -173,6 +180,12 @@ class ArgsTests(unittest.TestCase):
         c = pj.parse_args(["--jar", "a.jar", "--startup-window", "0"])
         self.assertEqual(c.startup_window, 0)
 
+    def test_started_pattern_flag(self):
+        self.assertEqual(pj.parse_args(["--jar", "a.jar"]).started_pattern, "")
+        c = pj.parse_args(["--jar", "a.jar", "--started-pattern", "Started .* in"])
+        self.assertEqual(c.started_pattern, "Started .* in")
+        self.assertNotIn("--started-pattern", pj.Config(name="x", jar="a").args())
+
     def test_args_inverse(self):
         for name, c in ROUND_TRIP_CASES.items():
             with self.subTest(name):
@@ -234,6 +247,17 @@ class ResolveTests(unittest.TestCase):
 
         bad = pj.Config(jar=jar, java=java, stop_timeout=1.0, startup_window=-1.0)
         with self.assertRaises(pj.Error):
+            bad.resolve()
+        c = pj.Config(jar=jar, java=java, stop_timeout=1.0, startup_window=60.0,
+                      started_pattern="Started")
+        c.resolve()
+        bad = pj.Config(jar=jar, java=java, stop_timeout=1.0, startup_window=60.0,
+                        started_pattern="(unclosed")
+        with self.assertRaisesRegex(pj.Error, "started-pattern"):
+            bad.resolve()
+        bad = pj.Config(jar=jar, java=java, stop_timeout=1.0, startup_window=0.0,
+                        started_pattern="Started")
+        with self.assertRaisesRegex(pj.Error, "startup-window"):
             bad.resolve()
         bad = pj.Config(jar=jar, java=java, stop_timeout=0.0)
         with self.assertRaises(pj.Error):
@@ -338,6 +362,24 @@ class ConfigFileTests(unittest.TestCase):
         self.assertEqual(c.app_args, ["--port=1", "b c"])
         self.assertEqual(fs.values["display-name"], "Dev")
         self.assertEqual(fs.values["start"], "manual")
+
+    def test_started_pattern_key(self):
+        cfg = self.write("name = 'dev'\njar = 'a.jar'\n"
+                         "started-pattern = 'Started \\S+ in [0-9.]+ seconds'\n")
+        c, _ = self.parse(["--config", cfg], install=True)
+        self.assertEqual(c.started_pattern, r"Started \S+ in [0-9.]+ seconds")
+        c, _ = self.parse(["--config", cfg, "--started-pattern", "x"], install=True)
+        self.assertEqual(c.started_pattern, "x")
+
+    def test_started_pattern_invalid_in_config(self):
+        cfg = self.write("name = 'dev'\njar = 'a.jar'\nstarted-pattern = '(oops'\n")
+        with self.assertRaises(pj.Error) as cm:
+            self.parse(["--config", cfg], install=True)
+        self.assertIn(cfg, str(cm.exception))
+        self.assertIn("started-pattern", str(cm.exception))
+        cfg = self.write("[service.a]\njar = 'a.jar'\n[service.b]\nstarted-pattern = '['\n")
+        with self.assertRaisesRegex(pj.Error, r"\[service\.b\]: .*started-pattern"):
+            self.parse(["--config", cfg, "--name", "a"], choose=lambda names: self.fail("prompted"))
 
     def test_command_line_overrides(self):
         cfg = self.write(
