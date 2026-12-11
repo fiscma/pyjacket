@@ -755,6 +755,8 @@ class MultiServiceTests(unittest.TestCase):
                 self.assertEqual(c.stop_timeout, 45.0)
                 self.assertEqual(fs.values["start"], want["start"])
                 self.assertEqual(fs.values["display-name"], want["display"])
+                self.assertEqual(fs.values["python"],
+                                 p(r"C:\Program Files\Python314\python.exe"))
                 # The sample must survive the round trip through the binary path.
                 self.assertEqual(pj.parse_args(c.args()).args(), c.args())
 
