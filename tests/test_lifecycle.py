@@ -202,6 +202,71 @@ class StartedPatternTests(unittest.TestCase):
         self.assertEqual(f.w._line_buf, bytearray())
 
 
+class BannerTests(unittest.TestCase):
+    def test_banner_marker_before_jvm_starting(self):
+        f = Fake(120.0)
+        f.w.starting(pj.banner())
+        lines = f.out.text().splitlines()
+        self.assertEqual(lines[0], "--- pyjacket: %s ---" % pj.banner())
+        self.assertTrue(lines[1].startswith("--- pyjacket: JVM starting "))
+        self.assertEqual(len(lines), 2)
+
+    def test_no_banner_by_default(self):
+        f = Fake(120.0)
+        f.w.starting()
+        self.assertNotIn("Apache-2.0", f.out.text())
+
+    def test_supervise_logs_banner_once_and_writes_marker(self):
+        class Log:
+            def __init__(self):
+                self.lines = []
+
+            def infof(self, fmt, *a):
+                self.lines.append(fmt % a)
+
+            errorf = warnf = infof
+
+        log, f = Log(), Fake(120.0)
+        host = pj.ServiceHost(pj.Config())
+        host.log = log
+        orig = pj.Jvm
+
+        def boom(*a, **k):
+            raise OSError("no java")
+
+        pj.Jvm = boom
+        try:
+            host._supervise(f.w)
+        finally:
+            pj.Jvm = orig
+        self.assertEqual(log.lines.count(pj.banner()), 1)
+        self.assertEqual(log.lines[0], pj.banner())
+        out = f.out.text()
+        self.assertLess(out.index(pj.banner()), out.index("JVM starting"))
+
+    def test_run_interactive_logs_banner(self):
+        class Log:
+            def __init__(self):
+                self.lines = []
+
+            def infof(self, fmt, *a):
+                self.lines.append(fmt % a)
+
+        log = Log()
+        orig = pj.Jvm
+
+        def boom(*a, **k):
+            raise OSError("no java")
+
+        pj.Jvm = boom
+        try:
+            with self.assertRaises(OSError):
+                pj.run_interactive(pj.Config(), log)
+        finally:
+            pj.Jvm = orig
+        self.assertEqual(log.lines, [pj.banner()])
+
+
 class LifecycleTests(unittest.TestCase):
     def test_startup_pass_through_then_suppressed(self):
         f = Fake(120.0)
