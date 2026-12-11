@@ -39,10 +39,21 @@ class CliTests(unittest.TestCase):
         self.assertIn("unknown command", err)
 
     def test_version_and_help(self):
-        self.assertEqual(run("version"), (0, f"pyjacket {pj.VERSION}\n", ""))
-        code, out, err = run("help")
-        self.assertEqual(code, 0)
-        self.assertIn("usage:", out)
+        want = (f"pyjacket {pj.VERSION}\n"
+                f"Licensed under Apache-2.0: https://github.com/fiscma/pyjacket/blob/v{pj.VERSION}/LICENSE\n")
+        self.assertEqual(run("version"), (0, want, ""))
+        for cmd in ("help", "--help", "-h"):
+            code, out, err = run(cmd)
+            self.assertEqual(code, 0)
+            self.assertIn("usage:", out)
+            self.assertEqual(out.splitlines()[-1], pj.license_line())
+
+    def test_license_url_for_version(self):
+        self.assertEqual(pj.license_url("2.3.4"),
+                         "https://github.com/fiscma/pyjacket/blob/v2.3.4/LICENSE")
+        self.assertEqual(pj.license_url(), pj.license_url(pj.VERSION))
+        self.assertEqual(pj.banner(),
+                         f"pyjacket {pj.VERSION} (Apache-2.0, {pj.license_url()})")
 
     def test_name_commands_need_exactly_one_name(self):
         for cmd in ("start", "stop", "restart", "status", "uninstall"):

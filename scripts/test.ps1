@@ -268,6 +268,11 @@ try {
     Check "no unexpected-exit marker for a requested stop" (@($lines -match "exited unexpectedly").Count -eq 0)
     $events = @(Get-WinEvent -FilterHashtable @{ LogName = "Application"; ProviderName = $ServiceName } -ErrorAction SilentlyContinue)
     Check "wrapper wrote to the event log" ($events.Count -gt 0)
+    Check "event log has the version/license banner" (@($events | Where-Object { $_.Message -match "pyjacket \d+\.\d+\.\d+.* \(Apache-2\.0, https://github\.com/fiscma/pyjacket/blob/v" }).Count -gt 0)
+    $outAll = @(OutLines)
+    $bannerIdx = IndexOfLine $outAll "pyjacket: pyjacket \d+\.\d+\.\d+.* \(Apache-2\.0, " 0
+    $startIdx = IndexOfLine $outAll "pyjacket: JVM starting" 0
+    Check "out.log has the banner marker before JVM starting" (($bannerIdx -ge 0) -and ($startIdx -gt $bannerIdx))
 
     # --- 2. restart ------------------------------------------------------
     Write-Host "`n2. restart"
