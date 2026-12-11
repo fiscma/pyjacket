@@ -1,0 +1,48 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [1.0.0] - 2026-12-11
+
+First release. Port of [gojacket](https://github.com/fiscma/gojacket) to a
+single Python file (standard library only).
+
+### Added
+
+- Run a JAR as a Windows service with `python.exe` as the service binary.
+  Commands: `install`, `start`, `stop`, `restart`, `status`, `uninstall`,
+  `run` (foreground, for debugging) and `version`.
+- Launch parameters stored in the service's binary path; `status` reads them
+  back. Services whose binary path is not `<python> -I <pyjacket.py> run ...`
+  are refused.
+- JVM supervision: graceful stop via CTRL_C on a hidden console, kill after
+  `--stop-timeout` (default 30s), kill-on-close Job Object, unexpected JVM exit
+  reported as a service failure.
+- SCM recovery (restart after 10s, first three failures) and a preshutdown
+  timeout derived from the stop timeout.
+- Wrapper messages in the Windows Event Log; JVM console output in
+  `<workdir>\<name>.out.log` for `--startup-window` after start (default 2m),
+  around stop and on unexpected exit; capped at 10 MB with one backup.
+- Install options: `--display-name`, `--description`, `--java`, `--python`,
+  `--jvm-opt`, `--workdir`, `--stop-timeout`, `--startup-window`, `--start`
+  (`auto`, `delayed`, `manual`) and application arguments after `--`.
+- Warning when Python or `pyjacket.py` sits in a user profile.
+- `--env-file`, passed to the JVM as `-Denv=<path>` (#1).
+- `--app-yml`, passed to Spring Boot as
+  `--spring.config.additional-location=file:<path>` (#2).
+- `--config` TOML file for `install` and `run`; command-line flags override
+  it (#3).
+- Several services in one `--config` file via `[service.<name>]` tables with
+  shared top-level defaults (#5).
+
+### Changed
+
+- Python 3.11 or newer is required (`tomllib`).
+
+[Unreleased]: https://github.com/fiscma/pyjacket/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/fiscma/pyjacket/releases/tag/v1.0.0

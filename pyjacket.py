@@ -32,7 +32,7 @@ import traceback
 import types
 from datetime import datetime, timedelta, timezone
 
-VERSION = "dev"
+VERSION = "1.0.0"
 
 DEFAULT_STOP_TIMEOUT = 30.0  # seconds
 DEFAULT_STARTUP_WINDOW = 120.0  # seconds
