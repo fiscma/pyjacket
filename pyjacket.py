@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import traceback
 import types
 from datetime import datetime, timedelta, timezone
@@ -54,6 +55,7 @@ USAGE = """usage:
   pyjacket.py install --name <name> --jar <path> [--display-name s] [--description s]
                       [--java path] [--python path] [--jvm-opt opt]... [--workdir dir]
                       [--stop-timeout 30s] [--startup-window 2m] [--start auto|delayed|manual]
+                      [--env-file path] [--app-yml path] [--config file.toml]
                       [-- app args...]
   pyjacket.py start     <name>
   pyjacket.py stop      <name>
@@ -192,6 +194,8 @@ class FlagSet:
     def __init__(self):
         self._defs = {}
         self.values = {}
+        self.seen = set()  # flags given on the command line
+        self.separator = False  # "--" was given on the command line
 
     def add(self, name, kind, default, help_text=""):
         """kind is "str", "duration" or "list"."""
@@ -210,6 +214,7 @@ class FlagSet:
                 n = 2
                 if len(s) == 2:
                     i += 1
+                    self.separator = True
                     break
             name = s[n:]
             if not name or name[0] in "-=":
@@ -230,7 +235,23 @@ class FlagSet:
             self._set(name, value)
         return args[i:]
 
+    def set_default(self, name, value):
+        """Set a value that came from the config file, unless the flag was
+        given on the command line. value is a str, or a list of str for "list"
+        flags (which replaces the list as a whole)."""
+        if name in self.seen:
+            return
+        kind = self._defs[name][0]
+        if kind == "duration":
+            try:
+                self.values[name] = parse_duration(value)
+            except ValueError as e:
+                raise Error("config: invalid value %r for %s: %s" % (value, name, e))
+        else:
+            self.values[name] = list(value) if kind == "list" else value
+
     def _set(self, name, value):
+        self.seen.add(name)
         kind = self._defs[name][0]
         if kind == "duration":
             try:
@@ -259,6 +280,10 @@ class Config:
     startup_window: float = 0.0
     jvm_opts: list = dataclasses.field(default_factory=list)
     app_args: list = dataclasses.field(default_factory=list)
+    # Optional. env_file becomes -Denv=<path>, app_yml becomes
+    # --spring.config.additional-location=file:<path>.
+    env_file: str = ""
+    app_yml: str = ""
 
     def args(self):
         """Arguments for the "run" command, excluding "run" itself."""
@@ -270,6 +295,10 @@ class Config:
             "--stop-timeout", format_duration(self.stop_timeout),
             "--startup-window", format_duration(self.startup_window),
         ]
+        if self.env_file:
+            args += ["--env-file", self.env_file]
+        if self.app_yml:
+            args += ["--app-yml", self.app_yml]
         for o in self.jvm_opts:
             args += ["--jvm-opt", o]
         if self.app_args:
@@ -278,8 +307,16 @@ class Config:
         return args
 
     def command(self):
-        """The java arguments: JVM options, -jar, then the app's arguments."""
-        return list(self.jvm_opts) + ["-jar", self.jar] + list(self.app_args)
+        """The java arguments: JVM options, -Denv, -jar, then the app's
+        arguments (the Spring config location first)."""
+        cmd = list(self.jvm_opts)
+        if self.env_file:
+            cmd.append("-Denv=" + self.env_file)
+        cmd += ["-jar", self.jar]
+        if self.app_yml:
+            cmd.append("--spring.config.additional-location=file:"
+                       + self.app_yml.replace("\\", "/"))
+        return cmd + list(self.app_args)
 
     def resolve(self):
         """Make paths absolute and fill in defaults. Checks that the JAR
@@ -294,6 +331,12 @@ class Config:
         if os.path.isdir(jar):
             raise Error("jar: %s is a directory" % jar)
         self.jar = jar
+
+        self.env_file = _resolve_file("env-file", self.env_file)
+        self.app_yml = _resolve_file("app-yml", self.app_yml)
+        if "," in self.app_yml:
+            raise Error("app-yml: %s contains a comma; Spring splits the "
+                        "location list on commas" % self.app_yml)
 
         if not self.workdir:
             self.workdir = os.path.dirname(jar)
@@ -314,6 +357,20 @@ class Config:
         self.java = resolve_java(self.java)
 
 
+def _resolve_file(label, path):
+    """Make an optional file path absolute and check that it is a file."""
+    if not path:
+        return ""
+    p = os.path.abspath(path)
+    try:
+        os.stat(p)
+    except OSError as e:
+        raise Error("%s: %s" % (label, e))
+    if os.path.isdir(p):
+        raise Error("%s: %s is a directory" % (label, p))
+    return p
+
+
 def add_launch_flags(fs):
     fs.add("name", "str", "", "service name")
     fs.add("jar", "str", "", "path to the JAR")
@@ -324,6 +381,70 @@ def add_launch_flags(fs):
     fs.add("startup-window", "duration", DEFAULT_STARTUP_WINDOW,
            "how long JVM console output is logged after start (0 = not at all)")
     fs.add("jvm-opt", "list", None, "JVM option, repeatable")
+    fs.add("env-file", "str", "", "env file, passed to the JVM as -Denv=<path>")
+    fs.add("app-yml", "str", "",
+           "extra Spring config file (--spring.config.additional-location=file:<path>)")
+
+
+# Keys of a --config file. Flag names without dashes, plus app-args.
+CONFIG_PATH_KEYS = ("jar", "java", "python", "workdir", "env-file", "app-yml")
+CONFIG_STR_KEYS = CONFIG_PATH_KEYS + (
+    "name", "display-name", "description", "start", "stop-timeout", "startup-window")
+CONFIG_LIST_KEYS = ("jvm-opt", "app-args")
+
+
+def load_config_file(path):
+    """Read a TOML file of pyjacket parameters. Returns (values, dir): a dict
+    keyed like the flags (plus "app-args"), paths made absolute against the
+    file's directory."""
+    path = os.path.abspath(path)
+    try:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except OSError as e:
+        raise Error("config: %s" % e)
+    except UnicodeDecodeError:
+        raise Error("config: %s: not valid UTF-8 (save the file as UTF-8; "
+                    "PowerShell 5.1 and Notepad's \"Unicode\" write UTF-16)" % path)
+    except tomllib.TOMLDecodeError as e:
+        raise Error("config: %s: %s" % (path, e))
+    base = os.path.dirname(path)
+    out = {}
+    for key, val in data.items():
+        if key in CONFIG_LIST_KEYS:
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                raise Error("config: %s: %s must be an array of strings" % (path, key))
+        elif key in CONFIG_STR_KEYS:
+            if not isinstance(val, str):
+                raise Error("config: %s: %s must be a string" % (path, key))
+            if key in CONFIG_PATH_KEYS and val:
+                val = os.path.normpath(os.path.join(base, val))
+        else:
+            raise Error("config: %s: unknown key %r" % (path, key))
+        out[key] = val
+    return out
+
+
+def parse_launch_flags(fs, args):
+    """Parse args, merge in the --config file (command line wins) and build a
+    Config."""
+    fs.add("config", "str", "", "TOML file with parameters (command line overrides it)")
+    try:
+        rest = fs.parse(args)
+    except HelpRequested:
+        print(USAGE)
+        raise ExitCode(0)
+    file_app_args = None
+    if fs.values["config"]:
+        for key, val in load_config_file(fs.values["config"]).items():
+            if key == "app-args":
+                file_app_args = val
+            elif key in fs.values:  # install-only keys are ignored by "run"
+                fs.set_default(key, val)
+    c = config_from_flags(fs, rest, args)
+    if file_app_args is not None and not fs.separator:
+        c.app_args = list(file_app_args)
+    return c
 
 
 def config_from_flags(fs, rest, args):
@@ -333,7 +454,7 @@ def config_from_flags(fs, rest, args):
     c = Config(
         name=v["name"], jar=v["jar"], java=v["java"], workdir=v["workdir"],
         stop_timeout=v["stop-timeout"], startup_window=v["startup-window"],
-        jvm_opts=list(v["jvm-opt"]),
+        jvm_opts=list(v["jvm-opt"]), env_file=v["env-file"], app_yml=v["app-yml"],
     )
     n = len(rest)
     if n:
@@ -1813,6 +1934,10 @@ def service_status(name):
     out += "workdir:      %s\n" % lc.workdir
     out += "stop timeout: %s\n" % format_duration(lc.stop_timeout)
     out += "startup log:  %s\n" % format_duration(lc.startup_window)
+    if lc.env_file:
+        out += "env file:     %s\n" % lc.env_file
+    if lc.app_yml:
+        out += "app yml:      %s\n" % lc.app_yml
     for o in lc.jvm_opts:
         out += "jvm opt:      %s\n" % o
     for a in lc.app_args:
@@ -1911,12 +2036,7 @@ def cmd_install(args):
     fs.add("description", "str", "", "service description")
     fs.add("start", "str", START_AUTO, "start type: auto, delayed or manual")
     fs.add("python", "str", "", "path to python.exe (default: the running interpreter)")
-    try:
-        rest = fs.parse(args)
-    except HelpRequested:
-        print(USAGE)
-        raise ExitCode(0)
-    c = config_from_flags(fs, rest, args)
+    c = parse_launch_flags(fs, args)
     if not c.name:
         raise UsageError("--name is required")
     start = fs.values["start"]
@@ -1965,7 +2085,9 @@ def cmd_run(args):
     """What the service's binary path invokes. Also works from a terminal for
     debugging."""
     try:
-        c = parse_args(args)
+        fs = FlagSet()
+        add_launch_flags(fs)
+        c = parse_launch_flags(fs, args)
         _win()
         # Under the SCM the dispatcher takes over and returns when the service
         # has stopped. From a terminal it fails at once and we run in the
