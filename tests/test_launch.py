@@ -25,6 +25,10 @@ ROUND_TRIP_CASES = {
     "app arg looks like separator": pj.Config(
         name="x", jar="a.jar", java="java.exe", workdir=".", stop_timeout=60.0,
         app_args=["--", "--jar", "other.jar"]),
+    "env file and app yml": pj.Config(
+        name="x", jar=r"D:\a.jar", java=r"D:\j\java.exe", workdir="D:\\",
+        stop_timeout=30.0, env_file=r"D:\My Env\dev.env", app_yml=r"D:\cfg dir\app.yml",
+        jvm_opts=["-Xmx1g"], app_args=["--port=1"]),
 }
 
 
@@ -120,6 +124,23 @@ class ArgsTests(unittest.TestCase):
     def test_command(self):
         c = pj.Config(jar="a.jar", jvm_opts=["-Xmx1g"], app_args=["x", "y"])
         self.assertEqual(c.command(), ["-Xmx1g", "-jar", "a.jar", "x", "y"])
+
+    def test_command_env_file_and_app_yml(self):
+        c = pj.Config(jar="a.jar", jvm_opts=["-Xmx1g"], app_args=["x"],
+                      env_file=r"C:\My Dir\dev.env", app_yml=r"C:\cfg\app.yml")
+        self.assertEqual(c.command(), [
+            "-Xmx1g", r"-Denv=C:\My Dir\dev.env", "-jar", "a.jar",
+            "--spring.config.additional-location=file:C:/cfg/app.yml", "x"])
+
+    def test_app_yml_unc_and_spaces(self):
+        for path, want in [
+            (r"\\srv\share\app.yml", "file://srv/share/app.yml"),
+            (r"D:\cfg dir\app.yml", "file:D:/cfg dir/app.yml"),
+        ]:
+            with self.subTest(path):
+                c = pj.Config(jar="a.jar", app_yml=path)
+                self.assertEqual(c.command()[-1],
+                                 "--spring.config.additional-location=" + want)
 
     def test_separator_required_for_app_args(self):
         for args in [
@@ -226,6 +247,31 @@ class ResolveTests(unittest.TestCase):
         with self.assertRaises(pj.Error):
             bad.resolve()
 
+    def test_resolve_env_file_and_app_yml(self):
+        jar = self.touch("app.jar")
+        java = self.touch("java.exe")
+        env = self.touch("dev.env")
+        yml = self.touch("dev.yml")
+        c = pj.Config(jar=jar, java=java, stop_timeout=1.0, env_file=env, app_yml=yml)
+        c.resolve()
+        self.assertEqual((c.env_file, c.app_yml), (env, yml))
+        for field in ("env_file", "app_yml"):
+            for bad_path in (os.path.join(self.dir, "missing"), self.dir):
+                with self.subTest(field=field, path=bad_path):
+                    bad = pj.Config(jar=jar, java=java, stop_timeout=1.0)
+                    setattr(bad, field, bad_path)
+                    with self.assertRaises(pj.Error):
+                        bad.resolve()
+
+    def test_app_yml_comma_rejected(self):
+        jar = self.touch("app.jar")
+        java = self.touch("java.exe")
+        yml = self.touch("a,b.yml")
+        c = pj.Config(jar=jar, java=java, stop_timeout=1.0, app_yml=yml)
+        with self.assertRaises(pj.Error) as cm:
+            c.resolve()
+        self.assertIn("comma", str(cm.exception))
+
     def test_java_home(self):
         home_java = self.touch("home", "bin", "java.exe")
         old = os.environ.get("JAVA_HOME")
@@ -246,6 +292,168 @@ class ResolveTests(unittest.TestCase):
         with self.assertRaises(pj.Error):
             pj.resolve_python(self.dir)
         self.assertEqual(pj.resolve_python(""), os.path.abspath(sys.executable))
+
+
+class ConfigFileTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = os.path.realpath(self._tmp.name)
+
+    def write(self, text, *parts):
+        p = os.path.join(self.dir, *(parts or ("dev.toml",)))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        return p
+
+    def parse(self, args, install=False):
+        fs = pj.FlagSet()
+        pj.add_launch_flags(fs)
+        if install:
+            fs.add("display-name", "str", "")
+            fs.add("start", "str", pj.START_AUTO)
+            fs.add("python", "str", "")
+        return pj.parse_launch_flags(fs, args), fs
+
+    def test_values_and_relative_paths(self):
+        cfg = self.write(
+            'name = "dev"\njar = "build/app.jar"\nenv-file = "dev.env"\n'
+            'app-yml = "conf/dev.yml"\nworkdir = "w"\njava = "bin/java.exe"\n'
+            'jvm-opt = ["-Xmx1g", "-Dx=1"]\nstop-timeout = "45s"\n'
+            'startup-window = "0"\napp-args = ["--port=1", "b c"]\n'
+            'display-name = "Dev"\nstart = "manual"\n')
+        c, fs = self.parse(["--config", cfg], install=True)
+        j = lambda *p: os.path.join(self.dir, *p)  # noqa: E731
+        self.assertEqual(c.name, "dev")
+        self.assertEqual(c.jar, j("build", "app.jar"))
+        self.assertEqual(c.env_file, j("dev.env"))
+        self.assertEqual(c.app_yml, j("conf", "dev.yml"))
+        self.assertEqual(c.workdir, j("w"))
+        self.assertEqual(c.java, j("bin", "java.exe"))
+        self.assertEqual(c.jvm_opts, ["-Xmx1g", "-Dx=1"])
+        self.assertEqual((c.stop_timeout, c.startup_window), (45.0, 0.0))
+        self.assertEqual(c.app_args, ["--port=1", "b c"])
+        self.assertEqual(fs.values["display-name"], "Dev")
+        self.assertEqual(fs.values["start"], "manual")
+
+    def test_command_line_overrides(self):
+        cfg = self.write(
+            'name = "dev"\njar = "a.jar"\nstop-timeout = "45s"\n'
+            'jvm-opt = ["-Xmx1g", "-Dx=1"]\napp-args = ["--a", "--b"]\n')
+        c, _ = self.parse(["--config", cfg, "--name", "cli", "--stop-timeout", "5s",
+                           "--jvm-opt", "-Xms8m", "--", "--c"])
+        self.assertEqual(c.name, "cli")
+        self.assertEqual(c.stop_timeout, 5.0)
+        self.assertEqual(c.jvm_opts, ["-Xms8m"])
+        self.assertEqual(c.app_args, ["--c"])
+        self.assertEqual(c.jar, os.path.join(self.dir, "a.jar"))
+        # flags before or after --config make no difference
+        c, _ = self.parse(["--name", "cli", "--config", cfg])
+        self.assertEqual(c.name, "cli")
+
+    def test_config_is_not_stored(self):
+        cfg = self.write('name = "dev"\njar = "a.jar"\nenv-file = "e"\napp-args = ["x"]\n')
+        c, _ = self.parse(["--config", cfg])
+        self.assertNotIn("--config", c.args())
+        self.assertEqual(c.args()[-2:], ["--", "x"])
+        self.assertIn("--env-file", c.args())
+
+    def test_run_ignores_install_only_keys(self):
+        cfg = self.write(
+            'name = "dev"\njar = "a.jar"\nstart = "manual"\npython = "p"\n'
+            'display-name = "D"\ndescription = "desc"\n')
+        c, fs = self.parse(["--config", cfg])
+        self.assertEqual(c.name, "dev")
+        for key in ("start", "python", "display-name", "description"):
+            self.assertNotIn(key, fs.values)
+        self.assertFalse(hasattr(c, "start") or hasattr(c, "python"))
+
+    def test_explicit_default_value_beats_file(self):
+        cfg = self.write('jar = "a.jar"\nstop-timeout = "45s"\nenv-file = "e.env"\n')
+        c, _ = self.parse(["--config", cfg, "--stop-timeout", "30s"])
+        self.assertEqual(c.stop_timeout, 30.0)
+        c, _ = self.parse(["--config", cfg, "--env-file", ""])
+        self.assertEqual(c.env_file, "")
+
+    def test_empty_separator_clears_file_app_args(self):
+        cfg = self.write('jar = "a.jar"\napp-args = ["x", "y"]\n')
+        c, _ = self.parse(["--config", cfg, "--"])
+        self.assertEqual(c.app_args, [])
+        c, _ = self.parse(["--config", cfg])
+        self.assertEqual(c.app_args, ["x", "y"])
+        c, _ = self.parse(["--config", cfg, "--", "z"])
+        self.assertEqual(c.app_args, ["z"])
+
+    def test_utf16_config_file(self):
+        p = os.path.join(self.dir, "u16.toml")
+        with open(p, "w", encoding="utf-16") as f:
+            f.write('name = "dev"\n')
+        with self.assertRaises(pj.Error) as cm:
+            self.parse(["--config", p])
+        self.assertIn("UTF-8", str(cm.exception))
+
+    def test_errors(self):
+        cases = {
+            "unknown key": 'name = "x"\nbogus = "y"\n',
+            "action key": 'action = "install"\n',
+            "config key": 'config = "other.toml"\n',
+            "string expected": 'name = 5\n',
+            "array expected": 'jvm-opt = "-Xmx1g"\n',
+            "array of strings": 'app-args = ["a", 1]\n',
+            "duration must be string": 'stop-timeout = 30\n',
+            "bad duration": 'stop-timeout = "soon"\n',
+            "bad toml": 'name = \n',
+        }
+        for label, text in cases.items():
+            with self.subTest(label):
+                cfg = self.write(text)
+                with self.assertRaises(pj.Error):
+                    self.parse(["--config", cfg])
+
+    def test_missing_config_file(self):
+        with self.assertRaises(pj.Error):
+            self.parse(["--config", os.path.join(self.dir, "nope.toml")])
+
+    def test_required_checks_after_merge(self):
+        cfg = self.write('name = "dev"\n')
+        c, _ = self.parse(["--config", cfg])
+        self.assertEqual(c.jar, "")
+        with self.assertRaises(pj.Error):
+            c.resolve()
+        c, _ = self.parse(["--config", cfg, "--jar", "a.jar"])
+        self.assertEqual(c.jar, "a.jar")
+
+    def test_install_through_main(self):
+        # Only checks that main() reads --config and reports failures; the
+        # jar is missing, so it stops in resolve() before any env-file handling.
+        cfg = self.write('name = "dev"\njar = "missing.jar"\nenv-file = "e.env"\n')
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(pj.main(["install", "--config", cfg]), 1)
+        self.assertIn("jar:", err.getvalue())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(pj.main(["install", "--config", cfg + ".nope"]), 1)
+        self.assertIn("config:", err.getvalue())
+
+    def test_env_file_checked_after_config_merge(self):
+        open(os.path.join(self.dir, "a.jar"), "w").close()
+        java = os.path.join(self.dir, "java.exe")
+        open(java, "w").close()
+        cfg = self.write('jar = "a.jar"\njava = "java.exe"\nenv-file = "missing.env"\n')
+        c, _ = self.parse(["--config", cfg])
+        c.stop_timeout = 1.0
+        with self.assertRaises(pj.Error) as cm:
+            c.resolve()
+        self.assertIn("env-file", str(cm.exception))
+
+    def test_binary_path_rejects_config_flag(self):
+        with self.assertRaises(pj.NotOurs):
+            pj.parse_binary_path(
+                r"C:\py\python.exe -I C:\x\pyjacket.py run --name a --jar b.jar --config c.toml")
 
 
 class UserProfileTests(unittest.TestCase):

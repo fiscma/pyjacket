@@ -21,13 +21,16 @@ C:\Services\MyApp\
 **The wrapper owns the process. The application owns its configuration.**
 
 pyjacket manages the lifecycle of a JVM process through the Windows Service
-Control Manager (SCM). It knows nothing about the application inside the JAR:
+Control Manager (SCM). It does not interpret the application's configuration:
 no logging frameworks, no profiles, no property files, no app-specific
-environment variables.
+environment variables. It reads nothing at runtime; everything it needs is
+stored in the service registration at install time. `--env-file` and
+`--app-yml` are opt-in conveniences that only pass a path through to the JVM
+or the application (`--app-yml` is Spring Boot specific).
 
 ## Requirements
 
-- Windows, Python 3.9 or newer (developed against 3.14), 64-bit.
+- Windows, Python 3.11 or newer (developed against 3.14), 64-bit.
 - A Java runtime.
 - Python must live outside user profiles: an all-users install
   (`C:\Program Files\Python314`) or the python.org embeddable zip unpacked
@@ -62,12 +65,18 @@ Run these from an elevated prompt.
 | `--workdir`          | Working directory. Default: the JAR's directory.                     |
 | `--stop-timeout`     | How long the JVM gets to shut down before it is killed. Default `30s`. |
 | `--startup-window`   | How long JVM console output is logged after start. Default `2m`, `0` = not at all. |
+| `--env-file`         | Env file, passed to the JVM as `-Denv=<path>`. Made absolute, must exist. |
+| `--app-yml`          | Extra Spring config file (Spring Boot only), passed to the application as `--spring.config.additional-location=file:<path>`. Made absolute, must exist. The path must not contain commas, Spring splits the location list on them. |
+| `--config`           | TOML file with any of these parameters, see below. Not stored.       |
 | `--start`            | `auto` (default), `delayed` or `manual`.                             |
 | `-- app args...`     | Everything after `--` is passed to the application unchanged.        |
 
 Durations use Go syntax: `30s`, `2m`, `1h30m`, `1.5s`, `0`.
 
-The JVM is started as `java [jvm opts] -jar <jar> [app args]`. The Java path
+The JVM is started as
+`java [jvm opts] [-Denv=<env file>] -jar <jar> [--spring.config.additional-location=file:<app yml>] [app args]`,
+where the bracketed env and yml parts only appear with `--env-file` and
+`--app-yml`. The Java path
 is resolved once, at install time, and stored as an absolute path.
 
 Launch parameters are stored in the service registration itself, in the
@@ -78,13 +87,91 @@ service's binary path:
 ```
 
 `-I` runs Python in isolated mode, so `PYTHONPATH`, user site-packages and
-the current directory can't inject code into the service. There is no
-configuration file. `status` reads the parameters back, including the startup
+the current directory can't inject code into the service. The
+service reads no configuration file at runtime (a `--config` file is only read at install time, see below). `status` reads the parameters back, including the startup
 window (`startup log:`). `pyjacket.py run` with the same flags starts the JVM
 in the foreground, which is handy for debugging; Ctrl+C stops it.
 
 pyjacket only manages services whose binary path looks like
 `<python> -I <...pyjacket.py> run ...`. Anything else is refused.
+
+## Config file
+
+`--config dev.toml` (on `install` and `run`) reads parameters from a TOML
+file. Keys are the long flag names without dashes: `name`, `jar`,
+`display-name`, `description`, `java`, `python`, `jvm-opt` (array), `workdir`,
+`stop-timeout` (string, e.g. `"45s"`), `startup-window`, `start`, `env-file`,
+`app-yml`, `app-args` (array). The action is never in the file.
+
+Sample `dev.toml` with every key (all but `name` and `jar` are optional):
+
+```toml
+# Service
+name         = "Leistungsverrechnung-dev"
+display-name = "Leistungsverrechnung (dev)"
+description  = "Leistungsverrechnung batch service, dev environment"
+start        = "delayed"            # auto (default), delayed, manual
+
+# What to run
+jar     = 'C:\Services\Leistungsverrechnung\leistungsverrechnung.jar'
+workdir = 'C:\Services\Leistungsverrechnung'          # default: the JAR's directory
+java    = 'C:\Program Files\Java\jdk-21\bin\java.exe' # default: JAVA_HOME, then PATH
+python  = 'C:\Program Files\Python314\python.exe'     # default: the interpreter running install
+
+# JVM
+jvm-opt  = ["-Xmx512m", "-Dfile.encoding=UTF-8"]
+env-file = 'C:\Services\Leistungsverrechnung\dev.env'   # adds -Denv=<path>
+
+# Spring Boot: adds --spring.config.additional-location=file:<path>
+app-yml = 'C:\Services\Leistungsverrechnung\application-dev.yml'
+
+# Arguments passed to main(String[] args)
+app-args = [
+  "leistungsverrechnung",
+  '-username=hans',
+  '-filePath=C:\inputs\input.txt',
+  '-logById=C:\logs\log.txt',
+]
+
+# Timing
+stop-timeout   = "45s"   # default 30s
+startup-window = "5m"    # default 2m, "0" = no startup logging
+```
+
+```
+python pyjacket.py install --config dev.toml
+```
+
+starts the service as
+
+```
+java.exe -Xmx512m -Dfile.encoding=UTF-8 -Denv=C:\Services\Leistungsverrechnung\dev.env
+    -jar C:\Services\Leistungsverrechnung\leistungsverrechnung.jar
+    --spring.config.additional-location=file:C:/Services/Leistungsverrechnung/application-dev.yml
+    leistungsverrechnung -username=hans -filePath=C:\inputs\input.txt -logById=C:\logs\log.txt
+```
+
+(one line in reality). Any flag on the command line overrides the file, e.g.
+`install --config dev.toml --name Leistungsverrechnung-test`.
+
+- Command-line flags override the file, including when the command-line value
+  equals the default. For `jvm-opt` and `app-args` a command-line value
+  replaces the file's list entirely; an empty `--` on the command line clears
+  the file's `app-args`, and `--env-file ""` clears the file's `env-file`.
+- The file must be UTF-8. PowerShell 5.1 `>` / `Out-File` and Notepad's
+  "Unicode" write UTF-16, which is rejected; save as UTF-8.
+- On Windows, write paths as single-quoted literal strings or with forward
+  slashes. Backslashes in `"..."` strings are escapes.
+
+  ```toml
+  jar = 'C:\Services\MyApp\myapp.jar'
+  env-file = "C:/Services/MyApp/dev.env"
+  ```
+- Relative paths in the file are relative to the file's directory.
+- Unknown keys and wrong types are errors.
+- The file is read once, at `install` or `run`. Its values are stored in the
+  binary path as ordinary flags; `--config` itself is not. Editing the file
+  later changes nothing until you reinstall.
 
 ## Service account
 
@@ -199,8 +286,10 @@ Things that matter:
 
 - No embedded watchdog. Use SCM recovery.
 - No logging framework. Wrapper diagnostics go to the Windows Event Log.
-- No YAML/JSON/TOML configuration.
-- No knowledge of any particular Java framework.
+- No runtime configuration file. A TOML file can be given at install time
+  (`--config`), but nothing is read once the service runs.
+- No interpretation of application configuration. `--app-yml` is the one
+  Spring Boot specific convenience; everything else is framework neutral.
 - No installer, no packaging. It is one file.
 
 ## Testing
