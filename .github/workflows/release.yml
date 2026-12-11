@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.14'
+      - name: Check tag matches VERSION
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(python -I -c 'import sys; sys.path.insert(0, "."); import pyjacket; print(pyjacket.VERSION)')
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::Tag $TAG does not match VERSION in pyjacket.py (v$version)"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - run: python -m py_compile pyjacket.py
+      - run: python -m unittest discover -s tests -v
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          python -I - "$VERSION" > notes.md <<'PY'
+          import re, sys
+          version = sys.argv[1]
+          lines = open("CHANGELOG.md", encoding="utf-8").read().splitlines()
+          head = re.compile(r"^## \[" + re.escape(version) + r"\]( - .*)?$")
+          out, found = [], False
+          for line in lines:
+              if found and (line.startswith("## [") or re.match(r"^\[[^\]]+\]: ", line)):
+                  break
+              if found:
+                  out.append(line)
+              elif head.match(line):
+                  found = True
+          notes = "\n".join(out).strip()
+          if not notes:
+              sys.exit(f"error: CHANGELOG.md has no non-empty section for [{version}]")
+          print(notes)
+          PY
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          flags=()
+          case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$TAG" pyjacket.py \
+            --title "$TAG" \
+            --notes-file notes.md \
+            --verify-tag \
+            "${flags[@]}"

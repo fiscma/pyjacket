@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import re
 import sys
 import unittest
 
@@ -15,7 +16,18 @@ def run(*argv):
     return code, out.getvalue(), err.getvalue()
 
 
+SEMVER = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)"
+    r"(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
+    r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$"
+)
+
+
 class CliTests(unittest.TestCase):
+    def test_version_is_semver(self):
+        self.assertRegex(pj.VERSION, SEMVER)
+
     def test_no_args_is_usage_error(self):
         code, out, err = run()
         self.assertEqual(code, 2)
@@ -27,7 +39,7 @@ class CliTests(unittest.TestCase):
         self.assertIn("unknown command", err)
 
     def test_version_and_help(self):
-        self.assertEqual(run("version"), (0, "pyjacket dev\n", ""))
+        self.assertEqual(run("version"), (0, f"pyjacket {pj.VERSION}\n", ""))
         code, out, err = run("help")
         self.assertEqual(code, 0)
         self.assertIn("usage:", out)
