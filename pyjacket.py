@@ -393,10 +393,40 @@ CONFIG_STR_KEYS = CONFIG_PATH_KEYS + (
 CONFIG_LIST_KEYS = ("jvm-opt", "app-args")
 
 
+def _check_config_table(path, table, base, where=""):
+    """Validate one table of config keys; returns it with paths made absolute
+    against base. where prefixes error messages (e.g. "[service.x]: ")."""
+    out = {}
+    for key, val in table.items():
+        if key in CONFIG_LIST_KEYS:
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                raise Error("config: %s: %s%s must be an array of strings"
+                            % (path, where, key))
+        elif key in CONFIG_STR_KEYS:
+            if not isinstance(val, str):
+                raise Error("config: %s: %s%s must be a string" % (path, where, key))
+            if key in CONFIG_PATH_KEYS and val:
+                val = os.path.normpath(os.path.join(base, val))
+            if key in ("stop-timeout", "startup-window"):
+                try:
+                    parse_duration(val)
+                except ValueError as e:
+                    raise Error("config: %s: %sinvalid value %r for %s: %s"
+                                % (path, where, val, key, e))
+            elif key == "start" and val not in (START_AUTO, START_DELAYED, START_MANUAL):
+                raise Error("config: %s: %sinvalid start type %r (auto, delayed or manual)"
+                            % (path, where, val))
+        else:
+            raise Error("config: %s: %sunknown key %r" % (path, where, key))
+        out[key] = val
+    return out
+
+
 def load_config_file(path):
-    """Read a TOML file of pyjacket parameters. Returns (values, dir): a dict
-    keyed like the flags (plus "app-args"), paths made absolute against the
-    file's directory."""
+    """Read a TOML file of pyjacket parameters. Returns (defaults, services):
+    defaults is a dict keyed like the flags (plus "app-args"), services maps
+    each [service.<name>] to such a dict (empty for a single-configuration
+    file). Paths are made absolute against the file's directory."""
     path = os.path.abspath(path)
     try:
         with open(path, "rb") as f:
@@ -409,25 +439,79 @@ def load_config_file(path):
     except tomllib.TOMLDecodeError as e:
         raise Error("config: %s: %s" % (path, e))
     base = os.path.dirname(path)
-    out = {}
-    for key, val in data.items():
-        if key in CONFIG_LIST_KEYS:
-            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
-                raise Error("config: %s: %s must be an array of strings" % (path, key))
-        elif key in CONFIG_STR_KEYS:
-            if not isinstance(val, str):
-                raise Error("config: %s: %s must be a string" % (path, key))
-            if key in CONFIG_PATH_KEYS and val:
-                val = os.path.normpath(os.path.join(base, val))
-        else:
-            raise Error("config: %s: unknown key %r" % (path, key))
-        out[key] = val
-    return out
+    raw = data.pop("service", {})
+    if not isinstance(raw, dict) or not all(isinstance(t, dict) for t in raw.values()):
+        raise Error("config: %s: service must be a table of tables "
+                    "([service.<name>])" % path)
+    defaults = _check_config_table(path, data, base)
+    services = {}
+    for name, table in raw.items():
+        where = "[service.%s]: " % name
+        if not name or name.startswith("-"):
+            raise Error("config: %s: invalid service name %r (empty or starting "
+                        "with \"-\")" % (path, name))
+        if "name" in table:
+            raise Error("config: %s: %sname is not allowed (the table key is the "
+                        "service name)" % (path, where))
+        services[name] = _check_config_table(path, table, base, where)
+    if services and "name" in defaults:
+        raise Error("config: %s: name is not allowed next to [service.*] tables "
+                    "(the table key is the service name)" % path)
+    return defaults, services
 
 
-def parse_launch_flags(fs, args):
+def _is_tty(stream):
+    try:
+        return bool(stream and stream.isatty())
+    except Exception:  # closed stream, no isatty, ...
+        return False
+
+
+def choose_service(names, stdin=None, out=None):
+    """Ask which of names to use. Only when both stdin and the prompt stream
+    are consoles; anywhere else fail at once, never block. Accepts a number or
+    an exact name."""
+    stdin = sys.stdin if stdin is None else stdin
+    out = sys.stderr if out is None else out
+    refused = Error("config: several services in the file, select one with "
+                    "--name: %s" % ", ".join(names))
+    if not (_is_tty(stdin) and _is_tty(out)):
+        raise refused
+    while True:
+        out.write("Services:\n")
+        for i, n in enumerate(names, 1):
+            out.write("  %d) %s\n" % (i, n))
+        out.write("Select a service (number or name): ")
+        out.flush()
+        line = stdin.readline()  # Ctrl+C propagates; main() exits cleanly
+        if not line:
+            out.write("\n")
+            raise refused
+        answer = line.strip()
+        if answer in names:
+            return answer
+        if answer.isdigit() and 1 <= int(answer) <= len(names):
+            return names[int(answer) - 1]
+        out.write("Invalid choice: %r\n" % answer)
+
+
+def select_service(services, name, choose=choose_service):
+    """Pick the section to use: name if given, the only one, else ask."""
+    names = sorted(services)
+    if name:
+        if name not in services:
+            raise Error("config: no [service.%s] in the file (available: %s)"
+                        % (name, ", ".join(names)))
+        return name
+    if len(names) == 1:
+        return names[0]
+    return choose(names)
+
+
+def parse_launch_flags(fs, args, choose=choose_service):
     """Parse args, merge in the --config file (command line wins) and build a
-    Config."""
+    Config. With [service.<name>] tables, choose(names) picks one when --name
+    is not given."""
     fs.add("config", "str", "", "TOML file with parameters (command line overrides it)")
     try:
         rest = fs.parse(args)
@@ -436,7 +520,15 @@ def parse_launch_flags(fs, args):
         raise ExitCode(0)
     file_app_args = None
     if fs.values["config"]:
-        for key, val in load_config_file(fs.values["config"]).items():
+        merged, services = load_config_file(fs.values["config"])
+        if services:
+            if "name" in fs.seen and not fs.values["name"]:
+                raise UsageError("--name must not be empty")
+            name = select_service(services, fs.values["name"], choose)
+            merged = dict(merged)
+            merged.update(services[name])  # lists replace, not append
+            merged["name"] = name
+        for key, val in merged.items():
             if key == "app-args":
                 file_app_args = val
             elif key in fs.values:  # install-only keys are ignored by "run"
@@ -2160,6 +2252,9 @@ def main(argv=None):
             return 2
     except ExitCode as e:
         return e.code
+    except KeyboardInterrupt:
+        sys.stderr.write("\npyjacket %s: interrupted\n" % cmd)
+        return 130
     except UsageError as e:
         sys.stderr.write("pyjacket %s: %s\n" % (cmd, e))
         return 2

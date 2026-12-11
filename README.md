@@ -88,7 +88,7 @@ service's binary path:
 
 `-I` runs Python in isolated mode, so `PYTHONPATH`, user site-packages and
 the current directory can't inject code into the service. The
-service reads no configuration file at runtime (a `--config` file is only read at install time, see below). `status` reads the parameters back, including the startup
+service reads no configuration file at runtime (a `--config` file is only read by `install` and `run`, see below). `status` reads the parameters back, including the startup
 window (`startup log:`). `pyjacket.py run` with the same flags starts the JVM
 in the foreground, which is handy for debugging; Ctrl+C stops it.
 
@@ -172,6 +172,42 @@ java.exe -Xmx512m -Dfile.encoding=UTF-8 -Denv=C:\Services\Leistungsverrechnung\d
 - The file is read once, at `install` or `run`. Its values are stored in the
   binary path as ordinary flags; `--config` itself is not. Editing the file
   later changes nothing until you reinstall.
+
+### Several services in one file
+
+Top-level keys are shared defaults; each `[service.<name>]` table is one
+service. The table key is the service name, so `name` is not allowed in the
+file then.
+
+```toml
+jar     = 'C:\Services\Leistungsverrechnung\leistungsverrechnung.jar'
+jvm-opt = ["-Xmx512m"]
+
+[service.Leistungsverrechnung-dev]
+env-file = 'C:\Services\Leistungsverrechnung\dev.env'
+
+[service.Leistungsverrechnung-prod]
+env-file = 'C:\Services\Leistungsverrechnung\prod.env'
+jvm-opt  = ["-Xmx2g"]
+```
+
+```
+python pyjacket.py install --config pyjacket.toml --name Leistungsverrechnung-prod
+```
+
+- Precedence: command line, then `[service.<name>]`, then top-level. A list
+  (`jvm-opt`, `app-args`) in a section replaces the top-level list.
+- `--name X` uses `[service.X]`; an unknown name fails and lists the available
+  ones.
+- Without `--name`: one section is used as is. With several, a console
+  session gets a numbered list and picks by number or name. Without a
+  console (pipeline, redirected stdin or stderr) it fails at once and lists the names;
+  it never waits for input.
+- Same on `run`, so a section can be tried in the foreground first.
+- `name` and `jar` must be set after merging. As before, the merged values are
+  baked into the service's command line; the file is not read at runtime.
+
+A commented sample is in [examples/pyjacket.toml](examples/pyjacket.toml).
 
 ## Service account
 
