@@ -1,0 +1,39 @@
+# Sample multi-service config for pyjacket.
+#
+#   python pyjacket.py install --config examples/pyjacket.toml --name Leistungsverrechnung-prod
+#   python pyjacket.py install --config examples/pyjacket.toml     # asks on a console
+#
+# Top-level keys are shared defaults. Each [service.<name>] table is one
+# installable service; the table key is the service name (no `name` key).
+# Precedence: command line > [service.<name>] > top-level.
+# Lists (jvm-opt, app-args) in a section replace the top-level list.
+# Relative paths are resolved against this file's directory.
+# Single quotes = TOML literal strings, so backslashes stay as written.
+
+# ---- Shared defaults
+jar          = 'C:\Services\Leistungsverrechnung\leistungsverrechnung.jar'
+workdir      = 'C:\Services\Leistungsverrechnung'
+description  = "Leistungsverrechnung batch service"
+start        = "delayed"
+jvm-opt      = ["-Xmx512m", "-Dfile.encoding=UTF-8"]
+stop-timeout = "45s"
+app-args = [
+  "leistungsverrechnung",
+  '-username=hans',
+  '-filePath=C:\inputs\input.txt',
+  '-logById=C:\logs\log.txt',
+]
+
+# ---- dev: only what differs
+[service.Leistungsverrechnung-dev]
+display-name = "Leistungsverrechnung (dev)"
+env-file     = 'C:\Services\Leistungsverrechnung\dev.env'
+app-yml      = 'C:\Services\Leistungsverrechnung\application-dev.yml'
+
+# ---- prod: bigger heap (replaces the default jvm-opt list), longer startup window
+[service.Leistungsverrechnung-prod]
+display-name   = "Leistungsverrechnung (prod)"
+env-file       = 'C:\Services\Leistungsverrechnung\prod.env'
+app-yml        = 'C:\Services\Leistungsverrechnung\application-prod.yml'
+jvm-opt        = ["-Xmx2g", "-Dfile.encoding=UTF-8"]
+startup-window = "5m"

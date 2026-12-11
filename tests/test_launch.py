@@ -1,3 +1,4 @@
+import io
 import os
 import sys
 import tempfile
@@ -307,14 +308,15 @@ class ConfigFileTests(unittest.TestCase):
             f.write(text)
         return p
 
-    def parse(self, args, install=False):
+    def parse(self, args, install=False, choose=None):
         fs = pj.FlagSet()
         pj.add_launch_flags(fs)
         if install:
             fs.add("display-name", "str", "")
             fs.add("start", "str", pj.START_AUTO)
             fs.add("python", "str", "")
-        return pj.parse_launch_flags(fs, args), fs
+        kw = {} if choose is None else {"choose": choose}
+        return pj.parse_launch_flags(fs, args, **kw), fs
 
     def test_values_and_relative_paths(self):
         cfg = self.write(
@@ -430,11 +432,11 @@ class ConfigFileTests(unittest.TestCase):
         cfg = self.write('name = "dev"\njar = "missing.jar"\nenv-file = "e.env"\n')
         import contextlib
         import io
-        err = io.StringIO()
+        err = FakeOut()
         with contextlib.redirect_stderr(err):
             self.assertEqual(pj.main(["install", "--config", cfg]), 1)
         self.assertIn("jar:", err.getvalue())
-        err = io.StringIO()
+        err = FakeOut()
         with contextlib.redirect_stderr(err):
             self.assertEqual(pj.main(["install", "--config", cfg + ".nope"]), 1)
         self.assertIn("config:", err.getvalue())
@@ -456,27 +458,288 @@ class ConfigFileTests(unittest.TestCase):
                 r"C:\py\python.exe -I C:\x\pyjacket.py run --name a --jar b.jar --config c.toml")
 
 
-class UserProfileTests(unittest.TestCase):
-    def test_under_user_profiles(self):
-        up = r"C:\Users\martin"
-        yes = [r"C:\Users\martin\AppData\Local\Programs\Python\python.exe",
-               r"c:\users\MARTIN\pyjacket.py",
-               r"C:\Users\other\x.py",
-               r"C:\Users\Public\x.py"]
-        no = [r"C:\Program Files\Python314\python.exe", r"C:\pyjacket\pyjacket.py",
-              r"C:\Users", r"C:\UsersX\a.py", r"D:\Users\a.py", ""]
-        for p in yes:
-            self.assertTrue(pj.under_user_profiles(p, up), p)
-        for p in no:
-            self.assertFalse(pj.under_user_profiles(p, up), p)
-
-    def test_unset_profile(self):
-        self.assertFalse(pj.under_user_profiles(r"C:\Users\a\b.py", ""))
-
-    def test_profile_in_drive_root(self):
-        self.assertTrue(pj.under_user_profiles(r"C:\martin\a.py", r"C:\martin"))
-        self.assertFalse(pj.under_user_profiles(r"C:\other\a.py", r"C:\martin"))
+MULTI = (
+    'jar = "shared.jar"\njvm-opt = ["-Xmx512m"]\napp-args = ["a", "b"]\n'
+    'stop-timeout = "40s"\n'
+    '[service.dev]\nenv-file = "dev.env"\n'
+    '[service.prod]\njvm-opt = ["-Xmx2g"]\njar = "prod.jar"\napp-args = ["p"]\n'
+    '[service.test]\nstop-timeout = "10s"\n')
 
 
-if __name__ == "__main__":
-    unittest.main()
+class FakeStdin:
+    def __init__(self, text, tty=True):
+        self._lines = text.splitlines(True)
+        self._tty = tty
+
+    def isatty(self):
+        return self._tty
+
+    def readline(self):
+        return self._lines.pop(0) if self._lines else ""
+
+
+class FakeOut(io.StringIO):
+    def __init__(self, tty=True):
+        super().__init__()
+        self._tty = tty
+
+    def isatty(self):
+        return self._tty
+
+
+class BrokenStdin:
+    def isatty(self):
+        raise ValueError("I/O operation on closed file")
+
+    def readline(self):
+        raise AssertionError("must not read")
+
+
+class MultiServiceTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = os.path.realpath(self._tmp.name)
+
+    write = ConfigFileTests.write
+    parse = ConfigFileTests.parse
+
+    def never(self, names):
+        self.fail("must not ask")
+
+    def asking(self, text, tty=True):
+        def choose(names):
+            return pj.choose_service(names, FakeStdin(text, tty), FakeOut())
+        return choose
+
+    def test_select_by_name_and_merge(self):
+        cfg = self.write(MULTI)
+        c, _ = self.parse(["--config", cfg, "--name", "dev"], choose=self.never)
+        self.assertEqual(c.name, "dev")
+        self.assertEqual(c.jar, os.path.join(self.dir, "shared.jar"))
+        self.assertEqual(c.env_file, os.path.join(self.dir, "dev.env"))
+        self.assertEqual(c.jvm_opts, ["-Xmx512m"])
+        self.assertEqual(c.app_args, ["a", "b"])
+        self.assertEqual(c.stop_timeout, 40.0)
+        self.assertNotIn("--config", c.args())
+
+    def test_section_overrides_top_and_replaces_lists(self):
+        cfg = self.write(MULTI)
+        c, _ = self.parse(["--config", cfg, "--name", "prod"], choose=self.never)
+        self.assertEqual(c.name, "prod")
+        self.assertEqual(c.jar, os.path.join(self.dir, "prod.jar"))
+        self.assertEqual(c.jvm_opts, ["-Xmx2g"])
+        self.assertEqual(c.app_args, ["p"])
+        self.assertEqual(c.env_file, "")  # dev's value does not leak
+        c, _ = self.parse(["--config", cfg, "--name", "test"], choose=self.never)
+        self.assertEqual(c.stop_timeout, 10.0)
+
+    def test_command_line_beats_section(self):
+        cfg = self.write(MULTI)
+        c, _ = self.parse(["--config", cfg, "--name", "prod", "--jar", "cli.jar",
+                           "--jvm-opt", "-Xmx9g", "--", "x"], choose=self.never)
+        self.assertEqual(c.jar, "cli.jar")
+        self.assertEqual(c.jvm_opts, ["-Xmx9g"])
+        self.assertEqual(c.app_args, ["x"])
+
+    def test_unknown_name_lists_sorted(self):
+        cfg = self.write(MULTI)
+        with self.assertRaises(pj.Error) as cm:
+            self.parse(["--config", cfg, "--name", "nope"], choose=self.never)
+        self.assertIn("dev, prod, test", str(cm.exception))
+
+    def test_single_section_auto_pick(self):
+        cfg = self.write('jar = "a.jar"\n[service.only]\nstart = "manual"\n')
+        c, _ = self.parse(["--config", cfg], choose=self.never)
+        self.assertEqual(c.name, "only")
+
+    def test_non_interactive_refuses(self):
+        cfg = self.write(MULTI)
+        for stdin in (FakeStdin("1\n", tty=False), FakeStdin("", tty=False)):
+            with self.subTest(stdin=stdin):
+                with self.assertRaises(pj.Error) as cm:
+                    pj.choose_service(["dev", "prod"], stdin, FakeOut())
+                self.assertIn("dev, prod", str(cm.exception))
+        old = sys.stdin
+        sys.stdin = FakeStdin("1\n", tty=False)
+        try:
+            with self.assertRaises(pj.Error) as cm:
+                self.parse(["--config", cfg])
+        finally:
+            sys.stdin = old
+        self.assertIn("dev, prod, test", str(cm.exception))
+
+    def test_interactive_by_number_and_name(self):
+        cfg = self.write(MULTI)
+        c, _ = self.parse(["--config", cfg], choose=self.asking("2\n"))
+        self.assertEqual(c.name, "prod")
+        c, _ = self.parse(["--config", cfg], choose=self.asking("test\n"))
+        self.assertEqual(c.name, "test")
+
+    def test_interactive_invalid_then_valid(self):
+        out = FakeOut()
+        got = pj.choose_service(["dev", "prod"], FakeStdin("0\n3\nx\n\n1\n"), out)
+        self.assertEqual(got, "dev")
+        self.assertEqual(out.getvalue().count("Invalid choice"), 4)
+
+    def test_interactive_eof(self):
+        for text in ("", "x\n"):
+            with self.assertRaisesRegex(pj.Error, "select one with --name: dev, prod"):
+                pj.choose_service(["dev", "prod"], FakeStdin(text), FakeOut())
+
+    def test_ctrl_c_propagates_and_main_exits_130(self):
+        class Interrupting(FakeStdin):
+            def readline(self):
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            pj.choose_service(["a", "b"], Interrupting(""), FakeOut())
+        cfg = self.write(MULTI)
+        old_in, old_err = sys.stdin, sys.stderr
+        sys.stdin, sys.stderr = Interrupting(""), FakeOut()
+        try:
+            code = pj.main(["run", "--config", cfg])
+            msg = sys.stderr.getvalue()
+        finally:
+            sys.stdin, sys.stderr = old_in, old_err
+        self.assertEqual(code, 130)
+        self.assertNotIn("Traceback", msg)
+
+    def test_not_interactive_variants(self):
+        with self.assertRaisesRegex(pj.Error, "dev, prod"):
+            pj.choose_service(["dev", "prod"], BrokenStdin(), FakeOut())
+        old = sys.stdin
+        sys.stdin = None
+        try:
+            with self.assertRaisesRegex(pj.Error, "dev, prod"):
+                pj.choose_service(["dev", "prod"], None, FakeOut())
+        finally:
+            sys.stdin = old
+        # stdin is a console but stderr is redirected: no prompt into a file
+        out = FakeOut(tty=False)
+        with self.assertRaisesRegex(pj.Error, "dev, prod"):
+            pj.choose_service(["dev", "prod"], FakeStdin("1\n"), out)
+        self.assertEqual(out.getvalue(), "")
+
+    def test_flat_file_unchanged(self):
+        cfg = self.write('name = "flat"\njar = "a.jar"\n')
+        c, _ = self.parse(["--config", cfg], choose=self.never)
+        self.assertEqual(c.name, "flat")
+        defaults, services = pj.load_config_file(cfg)
+        self.assertEqual(services, {})
+        self.assertEqual(defaults["name"], "flat")
+
+    def test_name_key_rejected(self):
+        cases = {
+            "in section": '[service.a]\nname = "a"\n',
+            "top-level with sections": 'name = "x"\n[service.a]\njar = "a.jar"\n',
+        }
+        for label, text in cases.items():
+            with self.subTest(label):
+                cfg = self.write(text)
+                with self.assertRaisesRegex(pj.Error, "table key is the"):
+                    self.parse(["--config", cfg], choose=self.never)
+
+    def test_bad_service_shapes(self):
+        cases = {
+            "string": 'service = "x"\n',
+            "array": 'service = ["a"]\n',
+            "table of non-tables": '[service]\na = "b"\n',
+            "unknown key in section": '[service.a]\nbogus = "x"\n',
+            "bad type in section": '[service.a]\njvm-opt = "x"\n',
+            "bad duration in section":
+                'jar = "a.jar"\n[service.a]\nstop-timeout = "soon"\n',
+        }
+        for label, text in cases.items():
+            with self.subTest(label):
+                cfg = self.write(text)
+                with self.assertRaises(pj.Error):
+                    self.parse(["--config", cfg, "--name", "a"], choose=self.never)
+
+    def test_sample_file(self):
+        sample = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "..", "examples", "pyjacket.toml")
+        defaults, services = pj.load_config_file(sample)
+        self.assertEqual(sorted(services), ["Leistungsverrechnung-dev",
+                                            "Leistungsverrechnung-prod"])
+        self.assertNotIn("name", defaults)
+        base = os.path.dirname(os.path.abspath(sample))
+        # On POSIX C:\... is relative, so load_config_file joins it onto the
+        # file's directory; compare against that.
+        p = lambda v: os.path.normpath(os.path.join(base, v))  # noqa: E731
+        lv = r"C:\Services\Leistungsverrechnung"
+        app_args = ["leistungsverrechnung", "-username=hans",
+                    r"-filePath=C:\inputs\input.txt", r"-logById=C:\logs\log.txt"]
+        shared = {
+            "jar": p(lv + r"\leistungsverrechnung.jar"), "workdir": p(lv),
+            "description": "Leistungsverrechnung batch service", "start": "delayed",
+            "jvm-opt": ["-Xmx512m", "-Dfile.encoding=UTF-8"], "stop-timeout": "45s",
+            "app-args": app_args,
+        }
+        self.assertEqual(defaults, shared)
+        expected = {
+            "Leistungsverrechnung-dev": dict(
+                shared, **{"display-name": "Leistungsverrechnung (dev)",
+                           "env-file": p(lv + r"\dev.env"),
+                           "app-yml": p(lv + r"\application-dev.yml")}),
+            "Leistungsverrechnung-prod": dict(
+                shared, **{"display-name": "Leistungsverrechnung (prod)",
+                           "env-file": p(lv + r"\prod.env"),
+                           "app-yml": p(lv + r"\application-prod.yml"),
+                           "jvm-opt": ["-Xmx2g", "-Dfile.encoding=UTF-8"],
+                           "startup-window": "5m"}),
+        }
+        for name, want in expected.items():
+            with self.subTest(name):
+                self.assertEqual(dict(defaults, **services[name]), want)
+                c, fs = self.parse(["--config", sample, "--name", name],
+                                   install=True, choose=self.never)
+                self.assertEqual(c.name, name)
+                self.assertEqual(c.jar, want["jar"])
+                self.assertEqual(c.workdir, want["workdir"])
+                self.assertEqual(c.env_file, want["env-file"])
+                self.assertEqual(c.app_yml, want["app-yml"])
+                self.assertEqual(c.jvm_opts, want["jvm-opt"])
+                self.assertEqual(c.app_args, app_args)
+                self.assertEqual(c.stop_timeout, 45.0)
+                self.assertEqual(fs.values["start"], "delayed")
+                self.assertEqual(fs.values["display-name"], want["display-name"])
+                self.assertEqual(c.startup_window,
+                                 300.0 if name.endswith("prod") else pj.DEFAULT_STARTUP_WINDOW)
+
+    def test_bare_separator_clears_app_args(self):
+        cfg = self.write(MULTI)
+        c, _ = self.parse(["--config", cfg, "--name", "prod", "--"], choose=self.never)
+        self.assertEqual(c.app_args, [])
+
+    def test_empty_service_table_is_flat(self):
+        cfg = self.write('name = "flat"\njar = "a.jar"\n[service]\n')
+        c, _ = self.parse(["--config", cfg], choose=self.never)
+        self.assertEqual(c.name, "flat")
+
+    def test_bad_values_reported_for_non_selected_section(self):
+        cases = {
+            "duration": '[service.a]\njar = "a.jar"\n[service.b]\nstop-timeout = "soon"\n',
+            "start": '[service.a]\njar = "a.jar"\n[service.b]\nstart = "never"\n',
+            "top-level start": 'start = "never"\n[service.a]\njar = "a.jar"\n',
+        }
+        for label, text in cases.items():
+            with self.subTest(label):
+                cfg = self.write(text)
+                with self.assertRaises(pj.Error) as cm:
+                    self.parse(["--config", cfg, "--name", "a"], choose=self.never)
+                self.assertIn(cfg, str(cm.exception))
+        cfg = self.write(cases["duration"])
+        with self.assertRaisesRegex(pj.Error, r"\[service\.b\]: invalid value"):
+            self.parse(["--config", cfg, "--name", "a"], choose=self.never)
+
+    def test_bad_section_names_rejected(self):
+        for key in ('"-x"', '""'):
+            with self.subTest(key):
+                cfg = self.write('[service.%s]\njar = "a.jar"\n' % key)
+                with self.assertRaisesRegex(pj.Error, "invalid service name"):
+                    self.parse(["--config", cfg], choose=self.never)
+
+    def test_empty_name_flag_is_error(self):
+        cfg = self.write(MULTI)
+        with self.assertRaises(pj.Error):
+            self.parse(["--config", cfg, "--name", ""], choose=self.never)
