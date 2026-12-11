@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 Martin Fischer
+# SPDX-License-Identifier: Apache-2.0
 """Run a JAR as a Windows service, using only the Python standard library.
 
     python pyjacket.py install --name MyApp --jar myapp.jar [options] [-- app args...]
