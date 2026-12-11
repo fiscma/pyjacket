@@ -354,3 +354,9 @@ Temurin 17).
 
 `scripts/bundle-probe.sh` builds the original ctypes feasibility probe
 (`probe/`), kept for reference.
+
+## License
+
+Copyright 2026 Martin Fischer. Licensed under the
+[Apache License 2.0](LICENSE); see [NOTICE](NOTICE). Contributions are
+accepted under the same license, see [CONTRIBUTING.md](CONTRIBUTING.md).
