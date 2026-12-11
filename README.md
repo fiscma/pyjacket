@@ -51,6 +51,11 @@ python pyjacket.py version
 
 Run these from an elevated prompt.
 
+`version` prints two lines: `pyjacket X.Y.Z` and
+`Licensed under Apache-2.0: https://github.com/fiscma/pyjacket/blob/vX.Y.Z/LICENSE`
+(the link points at the release tag). The usage text ends with the license
+line too. No other command prints it.
+
 `install` options:
 
 | Flag                 | Meaning                                                              |
@@ -261,7 +266,9 @@ through.
   - Every exit, requested or not, ends with `--- pyjacket: JVM exited, exit code N ---`.
     A JVM that fails to start gets the same line with the error instead.
 
-  Each start appends a `--- pyjacket: JVM starting <time> ---` line, so a crash
+  Each start first writes `--- pyjacket: pyjacket X.Y.Z (Apache-2.0, <license link>) ---`
+  (also logged once to the Event Log as an information event), then appends a
+  `--- pyjacket: JVM starting <time> ---` line, so a crash
   loop keeps its history. The file is capped: when it passes 10 MB it is rolled
   to `<name>.out.log.1`, replacing the previous backup.
 
@@ -310,7 +317,7 @@ their flags are still understood.
 ## Versioning
 
 [Semantic Versioning 2.0.0](https://semver.org). `VERSION` in `pyjacket.py` is
-the single source of truth; `pyjacket.py version` prints it. Changes are
+the single source of truth; `pyjacket.py version` prints it (with the license link). Changes are
 listed in [CHANGELOG.md](CHANGELOG.md).
 
 Breaking (major):

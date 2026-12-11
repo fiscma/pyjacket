@@ -35,6 +35,22 @@ import types
 from datetime import datetime, timedelta, timezone
 
 VERSION = "1.0.0"
+REPO_URL = "https://github.com/fiscma/pyjacket"
+
+
+def license_url(version=None):
+    """Link to the LICENSE file at the release tag of the given version."""
+    return "%s/blob/v%s/LICENSE" % (REPO_URL, VERSION if version is None else version)
+
+
+def license_line():
+    return "Licensed under Apache-2.0: " + license_url()
+
+
+def banner():
+    """The line written once per service start (Event Log and console log)."""
+    return "pyjacket %s (Apache-2.0, %s)" % (VERSION, license_url())
+
 
 DEFAULT_STOP_TIMEOUT = 30.0  # seconds
 DEFAULT_STARTUP_WINDOW = 120.0  # seconds
@@ -66,7 +82,9 @@ USAGE = """usage:
   pyjacket.py restart   <name>
   pyjacket.py status    <name>
   pyjacket.py uninstall <name>
-  pyjacket.py version"""
+  pyjacket.py version
+
+""" + license_line()
 
 
 # ---------------------------------------------------------------- errors
@@ -974,12 +992,15 @@ class LifecycleWriter:
         self._cancel = None
         self._ring = Ring()
 
-    def starting(self):
+    def starting(self, banner=None):
         """Write the start marker and begin the startup phase. The end of the
         window is driven by a timer, so the "output suppressed" marker appears
-        even if the JVM is silent at that moment."""
+        even if the JVM is silent at that moment. banner, if given, is
+        written as a marker line before the start marker."""
         with self._lock:
             self._t0 = self._now()
+            if banner:
+                self._marker("%s", banner)
             self._marker("JVM starting %s", rfc3339(self._t0))
             if self._window <= 0:
                 self._phase = _RUNNING
@@ -1694,7 +1715,8 @@ class ServiceHost:
 
     def _supervise(self, console):
         cfg, log = self.cfg, self.log
-        console.starting()
+        log.infof("%s", banner())
+        console.starting(banner())
         try:
             jvm = Jvm(cfg, console, True, on_exit=lambda: self.events.put(("exited", None)))
         except OSError as e:
@@ -1774,6 +1796,7 @@ def run_interactive(cfg, log):
     interrupted = threading.Event()
     old = signal.signal(signal.SIGINT, lambda signum, frame: interrupted.set())
     try:
+        log.infof("%s", banner())
         jvm = Jvm(cfg, None, False)
         log.infof("JVM started, pid %d (Ctrl+C to stop)", jvm.pid)
 
@@ -2356,6 +2379,7 @@ def main(argv=None):
             _with_name(cmd, args, service_status)
         elif cmd == "version":
             print("pyjacket", VERSION)
+            print(license_line())
         elif cmd in ("-h", "--help", "help"):
             print(USAGE)
         else:
