@@ -294,6 +294,37 @@ runs `install`). To upgrade pyjacket, stop the services, replace the file and
 start them again. Registrations from an older version keep working as long as
 their flags are still understood.
 
+## Versioning
+
+[Semantic Versioning 2.0.0](https://semver.org). `VERSION` in `pyjacket.py` is
+the single source of truth; `pyjacket.py version` prints it. Changes are
+listed in [CHANGELOG.md](CHANGELOG.md).
+
+Breaking (major):
+
+- CLI: removed or renamed commands or flags, changed defaults, changed exit
+  codes.
+- Config file: removed or renamed keys, changed semantics or precedence.
+- Service registration: the format of the binary path
+  (`<python> -I <pyjacket.py> run ...`). An installed service must keep working
+  after `pyjacket.py` is replaced with a newer minor or patch version.
+- Minimum Python version.
+
+Minor: new flags, keys, commands, backwards-compatible behavior. Patch: bug
+fixes only.
+
+Release steps:
+
+1. Set `VERSION` and move the `Unreleased` entries in `CHANGELOG.md` under the
+   new version heading with its date (and fix the link references).
+2. Merge to `main`.
+3. `git tag vX.Y.Z && git push origin vX.Y.Z`
+
+The release workflow checks that the tag matches `VERSION`, runs the unit
+tests and creates the GitHub Release with `pyjacket.py` attached and the
+changelog section as notes. A version with a suffix (`1.1.0-rc.1`) is marked
+as a prerelease.
+
 ## Design
 
 | Module                        | Responsibility                    |
