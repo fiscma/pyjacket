@@ -37,6 +37,9 @@ ROUND_TRIP_CASES = {
         name="x", jar=r"D:\a.jar", java=r"D:\j\java.exe", workdir="D:\\",
         stop_timeout=30.0, env_file=r"D:\My Env\dev.env", app_yml=r"D:\cfg dir\app.yml",
         jvm_opts=["-Xmx1g"], app_args=["--port=1"]),
+    "log dir": pj.Config(
+        name="x", jar=r"D:\a.jar", java=r"D:\j\java.exe", workdir="D:\\",
+        stop_timeout=30.0, log_dir=r"E:\My Logs"),
 }
 
 
@@ -137,7 +140,8 @@ class ArgsTests(unittest.TestCase):
         c = pj.Config(jar="a.jar", jvm_opts=["-Xmx1g"], app_args=["x"],
                       env_file=r"C:\My Dir\dev.env", app_yml=r"C:\cfg\app.yml")
         self.assertEqual(c.command(), [
-            "-Xmx1g", r"-Denv=C:\My Dir\dev.env", "-jar", "a.jar",
+            "-Xmx1g", r"-Denv=C:\My Dir\dev.env", r"-Denv.file=C:\My Dir\dev.env",
+            "-jar", "a.jar",
             "--spring.config.additional-location=file:C:/cfg/app.yml", "x"])
 
     def test_app_yml_unc_and_spaces(self):
@@ -259,6 +263,27 @@ class ResolveTests(unittest.TestCase):
                         started_pattern="Started")
         with self.assertRaisesRegex(pj.Error, "startup-window"):
             bad.resolve()
+
+    def test_resolve_log_dir(self):
+        jar = self.touch("app.jar")
+        java = self.touch("java.exe")
+        c = pj.Config(name="svc", jar=jar, java=java, stop_timeout=1.0)
+        c.resolve()
+        self.assertEqual(c.log_dir, "")
+        self.assertEqual(c.output_log(), os.path.join(self.dir, "svc.out.log"))
+
+        logs = os.path.join(self.dir, "logs")
+        os.mkdir(logs)
+        c = pj.Config(name="svc", jar=jar, java=java, stop_timeout=1.0, log_dir=logs)
+        c.resolve()
+        self.assertEqual(c.output_log(), os.path.join(logs, "svc.out.log"))
+        self.assertIn("--log-dir", c.args())
+
+        for bad_path in (os.path.join(self.dir, "missing"), jar):
+            with self.subTest(path=bad_path):
+                bad = pj.Config(jar=jar, java=java, stop_timeout=1.0, log_dir=bad_path)
+                with self.assertRaisesRegex(pj.Error, "log-dir"):
+                    bad.resolve()
         bad = pj.Config(jar=jar, java=java, stop_timeout=0.0)
         with self.assertRaises(pj.Error):
             bad.resolve()
@@ -346,6 +371,7 @@ class ConfigFileTests(unittest.TestCase):
         cfg = self.write(
             'name = "dev"\njar = "build/app.jar"\nenv-file = "dev.env"\n'
             'app-yml = "conf/dev.yml"\nworkdir = "w"\njava = "bin/java.exe"\n'
+            'log-dir = "logs"\n'
             'jvm-opt = ["-Xmx1g", "-Dx=1"]\nstop-timeout = "45s"\n'
             'startup-window = "0"\napp-args = ["--port=1", "b c"]\n'
             'display-name = "Dev"\nstart = "manual"\n')
@@ -356,6 +382,7 @@ class ConfigFileTests(unittest.TestCase):
         self.assertEqual(c.env_file, j("dev.env"))
         self.assertEqual(c.app_yml, j("conf", "dev.yml"))
         self.assertEqual(c.workdir, j("w"))
+        self.assertEqual(c.log_dir, j("logs"))
         self.assertEqual(c.java, j("bin", "java.exe"))
         self.assertEqual(c.jvm_opts, ["-Xmx1g", "-Dx=1"])
         self.assertEqual((c.stop_timeout, c.startup_window), (45.0, 0.0))
@@ -743,12 +770,14 @@ class MultiServiceTests(unittest.TestCase):
                 start="delayed", display="Stammdaten Sync (prod)"),
         }
         java = p(r"C:\Program Files\Java\jdk-21\bin\java.exe")
+        logs = p(r"C:\Services\logs")
         for name, want in expected.items():
             with self.subTest(name):
                 c, fs = self.parse(["--config", sample, "--name", name],
                                    install=True, choose=self.never)
                 self.assertEqual(c.name, name)
                 self.assertEqual(c.java, java)
+                self.assertEqual(c.log_dir, logs)  # shared default
                 for attr in ("jar", "workdir", "env_file", "app_yml", "jvm_opts",
                              "app_args", "startup_window", "started_pattern"):
                     self.assertEqual(getattr(c, attr), want[attr], attr)

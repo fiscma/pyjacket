@@ -20,6 +20,7 @@ start           = "delayed"                 # auto | delayed | manual
 stop-timeout    = "45s"                     # time the JVM gets to shut down
 startup-window  = "3m"                      # upper bound for startup logging
 started-pattern = 'Started \S+ in [0-9.]+ seconds'   # Spring Boot "ready" line
+log-dir         = 'C:\Services\logs'         # <name>.out.log for every service; default: workdir
 
 # JVM parameters (before -jar)
 jvm-opt = [
@@ -36,7 +37,7 @@ jvm-opt = [
 display-name = "Leistungsverrechnung (dev)"
 description  = "Leistungsverrechnung, dev"
 jar          = 'C:\Services\dev\Leistungsverrechnung\leistungsverrechnung.jar'
-env-file     = 'C:\Services\dev\Leistungsverrechnung\dev.env'           # -> -Denv=...
+env-file     = 'C:\Services\dev\Leistungsverrechnung\dev.env'           # -> -Denv=... -Denv.file=...
 app-yml      = 'C:\Services\dev\Leistungsverrechnung\application.yml'   # -> --spring.config.additional-location=...
 start        = "manual"
 # Application parameters (main(String[] args))

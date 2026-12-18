@@ -74,7 +74,7 @@ USAGE = """usage:
   pyjacket.py install --name <name> --jar <path> [--display-name s] [--description s]
                       [--java path] [--python path] [--jvm-opt opt]... [--workdir dir]
                       [--stop-timeout 30s] [--startup-window 2m] [--started-pattern regex]
-                      [--start auto|delayed|manual]
+                      [--start auto|delayed|manual] [--log-dir dir]
                       [--env-file path] [--app-yml path] [--config file.toml]
                       [-- app args...]
   pyjacket.py start     <name>
@@ -289,6 +289,10 @@ class FlagSet:
 # ---------------------------------------------------------------- launch config
 
 
+# System properties that carry --env-file. Apps differ in which one they read.
+ENV_FILE_PROPERTIES = ("-Denv", "-Denv.file")
+
+
 @dataclasses.dataclass
 class Config:
     """Everything needed to start the JVM."""
@@ -297,6 +301,8 @@ class Config:
     jar: str = ""
     java: str = ""
     workdir: str = ""
+    # Directory of <name>.out.log. Empty means the working directory.
+    log_dir: str = ""
     stop_timeout: float = 0.0  # seconds
     # How long console output is logged after start. Zero disables it.
     startup_window: float = 0.0
@@ -304,8 +310,8 @@ class Config:
     started_pattern: str = ""
     jvm_opts: list = dataclasses.field(default_factory=list)
     app_args: list = dataclasses.field(default_factory=list)
-    # Optional. env_file becomes -Denv=<path>, app_yml becomes
-    # --spring.config.additional-location=file:<path>.
+    # Optional. env_file becomes -Denv=<path> and -Denv.file=<path>,
+    # app_yml becomes --spring.config.additional-location=file:<path>.
     env_file: str = ""
     app_yml: str = ""
 
@@ -319,6 +325,8 @@ class Config:
             "--stop-timeout", format_duration(self.stop_timeout),
             "--startup-window", format_duration(self.startup_window),
         ]
+        if self.log_dir:
+            args += ["--log-dir", self.log_dir]
         if self.started_pattern:
             args += ["--started-pattern", self.started_pattern]
         if self.env_file:
@@ -333,16 +341,21 @@ class Config:
         return args
 
     def command(self):
-        """The java arguments: JVM options, -Denv, -jar, then the app's
-        arguments (the Spring config location first)."""
+        """The java arguments: JVM options, -Denv and -Denv.file, -jar, then
+        the app's arguments (the Spring config location first)."""
         cmd = list(self.jvm_opts)
         if self.env_file:
-            cmd.append("-Denv=" + self.env_file)
+            # Both common property names, so the app reads whichever it knows.
+            cmd += ["%s=%s" % (p, self.env_file) for p in ENV_FILE_PROPERTIES]
         cmd += ["-jar", self.jar]
         if self.app_yml:
             cmd.append("--spring.config.additional-location=file:"
                        + self.app_yml.replace("\\", "/"))
         return cmd + list(self.app_args)
+
+    def output_log(self):
+        """Path of the JVM console log: <log dir or workdir>\\<name>.out.log."""
+        return os.path.join(self.log_dir or self.workdir, self.name + ".out.log")
 
     def resolve(self):
         """Make paths absolute and fill in defaults. Checks that the JAR
@@ -374,6 +387,15 @@ class Config:
             raise Error("workdir: %s" % e)
         if not os.path.isdir(self.workdir):
             raise Error("workdir: %s is not a directory" % self.workdir)
+
+        if self.log_dir:
+            self.log_dir = os.path.abspath(self.log_dir)
+            try:
+                os.stat(self.log_dir)
+            except OSError as e:
+                raise Error("log-dir: %s" % e)
+            if not os.path.isdir(self.log_dir):
+                raise Error("log-dir: %s is not a directory" % self.log_dir)
 
         if self.stop_timeout <= 0:
             raise Error("--stop-timeout must be positive")
@@ -415,6 +437,7 @@ def add_launch_flags(fs):
     fs.add("jar", "str", "", "path to the JAR")
     fs.add("java", "str", "", "path to java.exe (default: JAVA_HOME, then PATH)")
     fs.add("workdir", "str", "", "working directory (default: the JAR's directory)")
+    fs.add("log-dir", "str", "", "directory for <name>.out.log (default: the working directory)")
     fs.add("stop-timeout", "duration", DEFAULT_STOP_TIMEOUT,
            "grace period before the JVM is killed")
     fs.add("startup-window", "duration", DEFAULT_STARTUP_WINDOW,
@@ -422,13 +445,13 @@ def add_launch_flags(fs):
     fs.add("started-pattern", "str", "",
            "regex; a console line matching it ends startup logging early")
     fs.add("jvm-opt", "list", None, "JVM option, repeatable")
-    fs.add("env-file", "str", "", "env file, passed to the JVM as -Denv=<path>")
+    fs.add("env-file", "str", "", "env file, passed to the JVM as -Denv=<path> and -Denv.file=<path>")
     fs.add("app-yml", "str", "",
            "extra Spring config file (--spring.config.additional-location=file:<path>)")
 
 
 # Keys of a --config file. Flag names without dashes, plus app-args.
-CONFIG_PATH_KEYS = ("jar", "java", "python", "workdir", "env-file", "app-yml")
+CONFIG_PATH_KEYS = ("jar", "java", "python", "workdir", "log-dir", "env-file", "app-yml")
 CONFIG_STR_KEYS = CONFIG_PATH_KEYS + (
     "name", "display-name", "description", "start", "stop-timeout", "startup-window",
     "started-pattern")
@@ -592,6 +615,7 @@ def config_from_flags(fs, rest, args):
     v = fs.values
     c = Config(
         name=v["name"], jar=v["jar"], java=v["java"], workdir=v["workdir"],
+        log_dir=v["log-dir"],
         stop_timeout=v["stop-timeout"], startup_window=v["startup-window"],
         started_pattern=v["started-pattern"],
         jvm_opts=list(v["jvm-opt"]), env_file=v["env-file"], app_yml=v["app-yml"],
@@ -1665,11 +1689,11 @@ class ServiceHost:
             self._close_log()
 
     def _open_output(self):
-        """Open <workdir>\\<name>.out.log. The JVM's console output is
+        """Open <log dir>\\<name>.out.log. The JVM's console output is
         filtered by the lifecycle writer: startup and shutdown output land
         here, which catches what it prints before the application's own
         logging is set up. The size cap is a backstop."""
-        path = os.path.join(self.cfg.workdir, self.cfg.name + ".out.log")
+        path = self.cfg.output_log()
         try:
             w = RotatingWriter(path, MAX_LOG_SIZE)
         except OSError as e:
@@ -2156,6 +2180,7 @@ def service_status(name):
     out += "jar:          %s\n" % lc.jar
     out += "java:         %s\n" % lc.java
     out += "workdir:      %s\n" % lc.workdir
+    out += "out log:      %s\n" % lc.output_log()
     out += "stop timeout: %s\n" % format_duration(lc.stop_timeout)
     out += "startup log:  %s\n" % format_duration(lc.startup_window)
     if lc.started_pattern:
