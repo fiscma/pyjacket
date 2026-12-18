@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-18
+
 ### Added
 
 - `--log-dir` (config key `log-dir`): directory for `<name>.out.log` and its
@@ -70,5 +72,6 @@ First release (1.0.0 was never tagged). Port of
   banner. (#12)
 - Requires Python 3.11 or newer (`tomllib`).
 
-[Unreleased]: https://github.com/fiscma/pyjacket/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/fiscma/pyjacket/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/fiscma/pyjacket/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/fiscma/pyjacket/releases/tag/v1.1.0
