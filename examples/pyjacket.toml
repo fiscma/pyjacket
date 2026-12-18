@@ -1,39 +1,89 @@
 # Sample multi-service config for pyjacket.
 #
-#   python pyjacket.py install --config examples/pyjacket.toml --name Leistungsverrechnung-prod
-#   python pyjacket.py install --config examples/pyjacket.toml     # asks on a console
+#   python pyjacket.py install --config pyjacket.toml --name Leistungsverrechnung-prod
+#   python pyjacket.py install --config pyjacket.toml          # asks on a console
+#   python pyjacket.py run     --config pyjacket.toml --name Leistungsverrechnung-dev
 #
-# Top-level keys are shared defaults. Each [service.<name>] table is one
-# installable service; the table key is the service name (no `name` key).
-# Precedence: command line > [service.<name>] > top-level.
-# Lists (jvm-opt, app-args) in a section replace the top-level list.
+# Top-level keys are shared defaults for every service below.
+# Each [service.<name>] table is one installable service; the table key is the
+# service name (no `name` key). Precedence: command line > section > top level.
+# Lists (jvm-opt, app-args) in a section REPLACE the top-level list, so a section
+# that sets jvm-opt must repeat the options it still wants.
 # Relative paths are resolved against this file's directory.
-# Single quotes = TOML literal strings, so backslashes stay as written.
+# Single quotes = TOML literal strings, so Windows backslashes stay as written.
 
-# ---- Shared defaults
-jar          = 'C:\Services\Leistungsverrechnung\leistungsverrechnung.jar'
-workdir      = 'C:\Services\Leistungsverrechnung'
-description  = "Leistungsverrechnung batch service"
-start        = "delayed"
-jvm-opt      = ["-Xmx512m", "-Dfile.encoding=UTF-8"]
-stop-timeout = "45s"
+# ---- Shared defaults ---------------------------------------------------------
+
+java            = 'C:\Program Files\Java\jdk-21\bin\java.exe'
+python          = 'C:\Program Files\Python314\python.exe'  # runs the service; default: the python running install
+start           = "delayed"                 # auto | delayed | manual
+stop-timeout    = "45s"                     # time the JVM gets to shut down
+startup-window  = "3m"                      # upper bound for startup logging
+started-pattern = 'Started \S+ in [0-9.]+ seconds'   # Spring Boot "ready" line
+
+# JVM parameters (before -jar)
+jvm-opt = [
+  "-Xms256m",
+  "-Xmx512m",
+  "-Dfile.encoding=UTF-8",
+  "-Duser.timezone=Europe/Berlin",
+]
+
+
+# ---- Leistungsverrechnung ----------------------------------------------------
+
+[service.Leistungsverrechnung-dev]
+display-name = "Leistungsverrechnung (dev)"
+description  = "Leistungsverrechnung, dev"
+jar          = 'C:\Services\dev\Leistungsverrechnung\leistungsverrechnung.jar'
+env-file     = 'C:\Services\dev\Leistungsverrechnung\dev.env'           # -> -Denv=...
+app-yml      = 'C:\Services\dev\Leistungsverrechnung\application.yml'   # -> --spring.config.additional-location=...
+start        = "manual"
+# Application parameters (main(String[] args))
 app-args = [
   "leistungsverrechnung",
   '-username=hans',
-  '-filePath=C:\inputs\input.txt',
-  '-logById=C:\logs\log.txt',
+  '-filePath=C:\Services\dev\inputs\input.txt',
+  '-logById=C:\Services\dev\logs\log.txt',
 ]
 
-# ---- dev: only what differs
-[service.Leistungsverrechnung-dev]
-display-name = "Leistungsverrechnung (dev)"
-env-file     = 'C:\Services\Leistungsverrechnung\dev.env'
-app-yml      = 'C:\Services\Leistungsverrechnung\application-dev.yml'
-
-# ---- prod: bigger heap (replaces the default jvm-opt list), longer startup window
 [service.Leistungsverrechnung-prod]
-display-name   = "Leistungsverrechnung (prod)"
-env-file       = 'C:\Services\Leistungsverrechnung\prod.env'
-app-yml        = 'C:\Services\Leistungsverrechnung\application-prod.yml'
-jvm-opt        = ["-Xmx2g", "-Dfile.encoding=UTF-8"]
+display-name = "Leistungsverrechnung (prod)"
+description  = "Leistungsverrechnung, production"
+jar          = 'C:\Services\prod\Leistungsverrechnung\leistungsverrechnung.jar'
+env-file     = 'C:\Services\prod\Leistungsverrechnung\prod.env'
+app-yml      = 'C:\Services\prod\Leistungsverrechnung\application.yml'
 startup-window = "5m"
+# Replaces the shared list: repeat what's still needed, add prod-only options.
+jvm-opt = [
+  "-Xms1g",
+  "-Xmx2g",
+  "-Dfile.encoding=UTF-8",
+  "-Duser.timezone=Europe/Berlin",
+  "-XX:+HeapDumpOnOutOfMemoryError",
+  '-XX:HeapDumpPath=C:\Services\prod\Leistungsverrechnung\dumps',
+]
+app-args = [
+  "leistungsverrechnung",
+  '-username=svc-lv',
+  '-filePath=\\fileserver\lv\inputs\input.txt',
+  '-logById=C:\Services\prod\logs\log.txt',
+]
+
+
+# ---- A second application: no app-args, only JVM system properties ----------
+
+[service.Stammdaten-Sync-prod]
+display-name = "Stammdaten Sync (prod)"
+description  = "Nightly master data sync"
+jar          = 'C:\Services\prod\StammdatenSync\stammdaten-sync.jar'
+workdir      = 'C:\Services\prod\StammdatenSync\work'   # default: the JAR's directory
+jvm-opt = [
+  "-Xmx768m",
+  "-Dfile.encoding=UTF-8",
+  "-Duser.timezone=Europe/Berlin",
+  "-Dsync.schedule=0 30 2 * * *",
+]
+# Not a Spring Boot app: no ready line to wait for, log the first 2 minutes.
+started-pattern = ""
+startup-window  = "2m"
