@@ -68,10 +68,11 @@ line too. No other command prints it.
 | `--python`           | Path to `python.exe` the service runs under. Default: the interpreter running `install`. Made absolute, must exist. |
 | `--jvm-opt`          | JVM option, e.g. `--jvm-opt -Xmx512m`. Repeatable.                   |
 | `--workdir`          | Working directory. Default: the JAR's directory.                     |
+| `--log-dir`          | Directory for `<name>.out.log`, see [Where things go](#where-things-go). Default: the working directory. Made absolute, must exist. |
 | `--stop-timeout`     | How long the JVM gets to shut down before it is killed. Default `30s`. |
 | `--startup-window`   | How long JVM console output is logged after start. Default `2m`, `0` = not at all. |
 | `--started-pattern`  | Regex matched per line against JVM console output. The first match ends startup logging early, see below. Default: none (log for the whole `--startup-window`). Needs a startup window above `0`. |
-| `--env-file`         | Env file, passed to the JVM as `-Denv=<path>`. Made absolute, must exist. |
+| `--env-file`         | Env file, passed to the JVM as `-Denv=<path>` and `-Denv.file=<path>`, see below. Made absolute, must exist. |
 | `--app-yml`          | Extra Spring config file (Spring Boot only), passed to the application as `--spring.config.additional-location=file:<path>`. Made absolute, must exist. The path must not contain commas, Spring splits the location list on them. |
 | `--config`           | TOML file with any of these parameters, see below. Not stored.       |
 | `--start`            | `auto` (default), `delayed` or `manual`.                             |
@@ -80,7 +81,7 @@ line too. No other command prints it.
 Durations use Go syntax: `30s`, `2m`, `1h30m`, `1.5s`, `0`.
 
 The JVM is started as
-`java [jvm opts] [-Denv=<env file>] -jar <jar> [--spring.config.additional-location=file:<app yml>] [app args]`,
+`java [jvm opts] [-Denv=<env file> -Denv.file=<env file>] -jar <jar> [--spring.config.additional-location=file:<app yml>] [app args]`,
 where the bracketed env and yml parts only appear with `--env-file` and
 `--app-yml`. The Java path
 is resolved once, at install time, and stored as an absolute path.
@@ -101,11 +102,36 @@ in the foreground, which is handy for debugging; Ctrl+C stops it.
 pyjacket only manages services whose binary path looks like
 `<python> -I <...pyjacket.py> run ...`. Anything else is refused.
 
+### Env file properties
+
+pyjacket does not know which system property your application reads the env
+file path from. `--env-file` therefore sets the two names in common use, both
+pointing to the same file:
+
+```
+-Denv=<env file> -Denv.file=<env file>
+```
+
+The application reads whichever it knows; the JVM and Spring Boot ignore the
+other. This also works as a safety net: an application that reads either name
+gets the file instead of falling back to its packaged defaults.
+
+Check which property your application reads before relying on this. If it is
+neither `env` nor `env.file`, `--env-file` has no effect on it and nothing
+warns you: the application starts without it. Pass
+the path yourself instead, e.g. `--jvm-opt -Dconfig.env=<path>`. Paths in
+`--jvm-opt` are stored as given: not made absolute, not checked.
+
+Both properties are built when the service starts, from the stored
+`--env-file` path. Services installed with an older pyjacket get
+`-Denv.file` after replacing `pyjacket.py` and restarting the service; no
+reinstall is needed.
+
 ## Config file
 
 `--config dev.toml` (on `install` and `run`) reads parameters from a TOML
 file. Keys are the long flag names without dashes: `name`, `jar`,
-`display-name`, `description`, `java`, `python`, `jvm-opt` (array), `workdir`,
+`display-name`, `description`, `java`, `python`, `jvm-opt` (array), `workdir`, `log-dir`,
 `stop-timeout` (string, e.g. `"45s"`), `startup-window`, `started-pattern`, `start`, `env-file`,
 `app-yml`, `app-args` (array). The action is never in the file.
 
@@ -121,12 +147,13 @@ start        = "delayed"            # auto (default), delayed, manual
 # What to run
 jar     = 'C:\Services\Leistungsverrechnung\leistungsverrechnung.jar'
 workdir = 'C:\Services\Leistungsverrechnung'          # default: the JAR's directory
+log-dir = 'C:\Services\logs'                          # <name>.out.log, default: workdir
 java    = 'C:\Program Files\Java\jdk-21\bin\java.exe' # default: JAVA_HOME, then PATH
 python  = 'C:\Program Files\Python314\python.exe'     # default: the interpreter running install
 
 # JVM
 jvm-opt  = ["-Xmx512m", "-Dfile.encoding=UTF-8"]
-env-file = 'C:\Services\Leistungsverrechnung\dev.env'   # adds -Denv=<path>
+env-file = 'C:\Services\Leistungsverrechnung\dev.env'   # adds -Denv=<path> -Denv.file=<path>
 
 # Spring Boot: adds --spring.config.additional-location=file:<path>
 app-yml = 'C:\Services\Leistungsverrechnung\application-dev.yml'
@@ -153,6 +180,7 @@ starts the service as
 
 ```
 java.exe -Xmx512m -Dfile.encoding=UTF-8 -Denv=C:\Services\Leistungsverrechnung\dev.env
+    -Denv.file=C:\Services\Leistungsverrechnung\dev.env
     -jar C:\Services\Leistungsverrechnung\leistungsverrechnung.jar
     --spring.config.additional-location=file:C:/Services/Leistungsverrechnung/application-dev.yml
     leistungsverrechnung -username=hans -filePath=C:\inputs\input.txt -logById=C:\logs\log.txt
@@ -227,8 +255,9 @@ The technical account needs:
 
 - read and execute on the Python installation and on `pyjacket.py`,
 - read on the JAR and on `java.exe`'s installation,
-- write on the working directory (`<name>.out.log` and the application's own
-  files go there).
+- write on the working directory (the application's own files go there) and
+  on the log directory (`<name>.out.log`; the working directory unless
+  `--log-dir` is set).
 
 If `python.exe` or `pyjacket.py` sits inside a user profile (anywhere under
 the parent of `%USERPROFILE%`, for example `C:\Users\...`), `install` prints a
@@ -242,8 +271,10 @@ through.
   timeout, startup failures). The source is registered by `install` and removed
   by `uninstall`. An existing source with the same name that belongs to
   something else is left alone (`install` warns).
-- **`<workdir>\<name>.out.log`**: the JVM's console output, but only around
-  the edges. Applications log to their own files, so while the app runs
+- **`<log dir>\<name>.out.log`**: the JVM's console output, but only around
+  the edges. The log directory is `--log-dir`, default the working directory;
+  `status` shows the full path as `out log:`. Service names are unique, so
+  several services can share one log directory. Applications log to their own files, so while the app runs
   normally nothing is written here.
   - Startup: output is written for `--startup-window` after each start
     (default 2 minutes, `0` = none), then a marker says it stopped.
@@ -270,7 +301,7 @@ through.
   (also logged once to the Event Log as an information event), then appends a
   `--- pyjacket: JVM starting <time> ---` line, so a crash
   loop keeps its history. The file is capped: when it passes 10 MB it is rolled
-  to `<name>.out.log.1`, replacing the previous backup.
+  to `<name>.out.log.1` in the same directory, replacing the previous backup.
 
 ## Failure handling
 
